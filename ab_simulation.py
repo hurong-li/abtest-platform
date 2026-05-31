@@ -1,0 +1,980 @@
+"""A/B 实验模拟：上传或生成数据后自动检验核心指标。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import streamlit as st
+from scipy import stats
+
+from ab_transition import expand_seamless_ab_traffic
+from guardrail_config import (
+    default_rule_for_metric,
+    enrich_guardrail_row,
+    ensure_guardrail_rules,
+)
+from ab_stats import (
+    assign_experiment_day_by_rank,
+    assign_experiment_days_cumulative,
+    planned_experiment_days,
+    planned_total_sample,
+)
+from experiment_report import analysis_result_to_dict, cache_north_star_trend_from_session, format_diff_ci_range
+
+VERSION_ALIASES = {
+    "对照组": "对照组",
+    "control": "对照组",
+    "a": "对照组",
+    "0": "对照组",
+    "实验组": "实验组",
+    "treatment": "实验组",
+    "b": "实验组",
+    "1": "实验组",
+}
+
+
+def _ensure_experiment_day_column(
+    df: pd.DataFrame, experiment_days: int, *, reassign: bool = False
+) -> pd.DataFrame:
+    out = df.copy()
+    if "experiment_day" in out.columns and not reassign:
+        return out
+    id_col = "user_id" if "user_id" in out.columns else "unit_id"
+    if id_col not in out.columns:
+        n = len(out)
+        days = max(1, int(experiment_days))
+        out["experiment_day"] = [
+            min(days, (i * days) // max(n, 1) + 1) for i in range(n)
+        ]
+        return out
+    out["experiment_day"] = assign_experiment_days_cumulative(
+        out, experiment_days, id_col=id_col
+    )
+    return out
+
+
+def _filter_metric_by_current_day(
+    df: pd.DataFrame, *, current_day: int, experiment_days: int
+) -> pd.DataFrame:
+    if current_day <= 0:
+        return df.iloc[0:0].copy()
+    work = _ensure_experiment_day_column(df, experiment_days)
+    return work[work["experiment_day"] <= current_day].copy()
+
+
+def _sync_ab_experiment_runtime(target_days: int) -> int:
+    """同步实验周期与当前运行天数，返回有效的 current_day。"""
+    target_days = max(1, int(target_days))
+    prev_target = st.session_state.get("ab_experiment_target_days")
+    if prev_target != target_days:
+        st.session_state.ab_experiment_target_days = target_days
+        metric_df = st.session_state.get("ab_metric_data")
+        if metric_df is not None and not getattr(metric_df, "empty", True):
+            st.session_state.ab_metric_data = _ensure_experiment_day_column(
+                metric_df, target_days, reassign=True
+            )
+            _invalidate_experiment_decision()
+
+    if "ab_experiment_current_day" not in st.session_state:
+        st.session_state.ab_experiment_current_day = 0
+    if "ab_experiment_status" not in st.session_state:
+        st.session_state.ab_experiment_status = "ready"
+
+    current = int(st.session_state.get("ab_experiment_current_day") or 0)
+    if current > target_days:
+        st.session_state.ab_experiment_current_day = target_days
+        current = target_days
+    return current
+
+
+def _init_ab_experiment_runtime(target_days: int) -> None:
+    _sync_ab_experiment_runtime(target_days)
+
+
+def _invalidate_experiment_decision() -> None:
+    """数据或流量变更后，需重新确认决策。"""
+    if st.session_state.get("ab_experiment_status") == "completed":
+        st.session_state.ab_experiment_status = "running"
+    st.session_state.pop("ab_north_star_trend", None)
+
+
+def _traffic_runtime_label(ab_experiment: Optional[Dict[str, Any]]) -> str:
+    if not ab_experiment:
+        return ""
+    plan = ab_experiment.get("traffic_plan") or {}
+    mode = ab_experiment.get("mode")
+    if mode == "seamless":
+        t = int(round(float(plan.get("treatment_pct", 20))))
+        c = int(round(float(plan.get("control_pct", 20))))
+        return f"流量 {c}% vs {t}%"
+    t = float(plan.get("treatment_pct", 50))
+    c = float(plan.get("control_pct", 50))
+    return f"流量 {c:.0f}% vs {t:.0f}%"
+
+
+def _render_experiment_runtime_panel(
+    *,
+    target_days: int,
+    configured: bool,
+    has_data: bool,
+    can_finish: bool,
+    ab_experiment: Optional[Dict[str, Any]] = None,
+) -> None:
+    _sync_ab_experiment_runtime(target_days)
+    current = int(st.session_state.get("ab_experiment_current_day") or 0)
+    status = st.session_state.get("ab_experiment_status", "ready")
+    progress = min(1.0, current / target_days) if target_days else 0.0
+
+    st.markdown("##### 实验运行")
+    if not configured:
+        st.warning(
+            "尚未在 **样本量计算** 中设定实验周期（需填写日均流量并点击「计算实验周期」）。"
+            f" 当前暂按 **{target_days}** 天演示。"
+        )
+    else:
+        st.caption(
+            f"已读取样本量计算结果：建议实验周期 **{target_days}** 天"
+            f"（总样本 ÷ 日均流量，且不少于 7 天）。"
+            " 推进实验天即模拟按日累计进组；**中途放量不会重置或延长实验日历**。"
+        )
+
+    traffic_label = _traffic_runtime_label(ab_experiment)
+    expand_flash = st.session_state.get("ab_traffic_expand_flash")
+    if expand_flash and has_data:
+        st.info(
+            f"已扩大流量至 **{int(expand_flash['control_pct'])}%/"
+            f"{int(expand_flash['treatment_pct'])}%** · "
+            f"实验日历仍在第 **{int(expand_flash['at_day'])}** 天（周期 **{target_days}** 天不变）。"
+            " 进实验样本与下方检验结果已按新流量重算，请确认后再结束实验。"
+        )
+
+    if not has_data:
+        st.info("请先在上方 **生成模拟数据** 或 **上传 CSV**，再推进实验天数。")
+
+    status_label = {
+        "ready": "待开始",
+        "running": "实验运行中",
+        "completed": "已结束，可决策",
+    }.get(status, status)
+    c1, c2 = st.columns([3, 1])
+    with c1:
+        day_text = f"**状态：{status_label}** · 第 **{current}** 天 / 至少 **{target_days}** 天"
+        if traffic_label:
+            day_text += f" · **{traffic_label}**"
+        st.markdown(day_text)
+    with c2:
+        st.markdown(f"**{progress * 100:.0f}%**")
+
+    st.progress(progress)
+
+    b1, b2, b3 = st.columns(3)
+    with b1:
+        advance = st.button(
+            "推进一天",
+            type="primary",
+            key="ab_advance_one_day",
+            disabled=status == "completed" or current >= target_days or not has_data,
+        )
+    with b2:
+        auto_run = st.button(
+            "自动运行至周期结束",
+            key="ab_auto_run_period",
+            disabled=status == "completed" or current >= target_days or not has_data,
+        )
+    with b3:
+        finish = st.button(
+            "结束实验开始决策",
+            key="ab_finish_experiment",
+            disabled=status == "completed" or current < target_days or not can_finish,
+        )
+
+    if advance:
+        st.session_state.ab_experiment_current_day = min(current + 1, target_days)
+        st.session_state.ab_experiment_status = "running"
+        st.session_state.pop("ab_north_star_trend", None)
+        st.rerun()
+    if auto_run:
+        st.session_state.ab_experiment_current_day = target_days
+        st.session_state.ab_experiment_status = "running"
+        st.session_state.pop("ab_north_star_trend", None)
+        st.rerun()
+    if finish:
+        st.session_state.ab_experiment_current_day = target_days
+        st.session_state.ab_experiment_status = "completed"
+        st.session_state.pop("ab_north_star_trend", None)
+        st.rerun()
+
+    if status == "completed":
+        st.success(
+            "实验已结束。请确认下方 **检验结果**，"
+            "再通过页面底部 **「进入下一步：报告导出」** 查看决策报告。"
+        )
+    elif not has_data:
+        pass
+    elif current <= 0:
+        st.info("数据已就绪，请点击 **「推进一天」** 开始累计样本并查看分析。")
+    elif current < target_days:
+        st.caption("实验尚未达到建议周期，可继续推进或扩大流量后重新分析。")
+    elif not can_finish:
+        st.warning("已达到实验周期，请先完成至少一天的 **累计分析**（推进天数后会自动刷新）。")
+    else:
+        st.success("已达到建议周期且分析完成，可点击 **「结束实验开始决策」** 锁定结果。")
+
+    st.markdown("---")
+
+
+@dataclass
+class AbAnalysisResult:
+    metric_type: str
+    metric_name: str
+    n_control: int
+    n_treatment: int
+    control_value: float
+    treatment_value: float
+    abs_diff: float
+    rel_diff_pct: float
+    p_value: float
+    ci_low: float
+    ci_high: float
+    control_ci_low: float
+    control_ci_high: float
+    treatment_ci_low: float
+    treatment_ci_high: float
+    alpha: float
+    significant: bool
+
+    @property
+    def conclusion(self) -> str:
+        is_prop = self.metric_type == "比例类"
+        ci_text = (
+            f"差值 {int((1 - self.alpha) * 100)}% 置信区间 "
+            f"[{format_diff_ci_range(self.ci_low, self.ci_high, is_prop=is_prop)}]。"
+        )
+        if self.significant:
+            direction = "高于" if self.abs_diff > 0 else "低于"
+            return f"在 α = {self.alpha} 下差异显著：实验组 {direction} 对照组。{ci_text}"
+        return f"在 α = {self.alpha} 下差异不显著，尚无足够证据表明两组不同。{ci_text}"
+
+
+def _normalize_version(val: Any) -> Optional[str]:
+    key = str(val).strip().lower()
+    if key in VERSION_ALIASES:
+        return VERSION_ALIASES[key]
+    text = str(val).strip()
+    if "对照组" in text:
+        return "对照组"
+    if "实验组" in text:
+        return "实验组"
+    return VERSION_ALIASES.get(key)
+
+
+def analyze_proportion(c: np.ndarray, t: np.ndarray, alpha: float = 0.05) -> Tuple[float, float, float, float, float]:
+    n_c, n_t = len(c), len(t)
+    p_c = float(c.mean()) if n_c else 0.0
+    p_t = float(t.mean()) if n_t else 0.0
+    conv_c, conv_t = int(c.sum()), int(t.sum())
+    table = [[conv_c, n_c - conv_c], [conv_t, n_t - conv_t]]
+    _, p_value = stats.chi2_contingency(table)[:2]
+
+    se_diff = np.sqrt(p_c * (1 - p_c) / max(n_c, 1) + p_t * (1 - p_t) / max(n_t, 1))
+    diff = p_t - p_c
+    z_crit = stats.norm.ppf(1 - alpha / 2)
+    ci_low = diff - z_crit * se_diff
+    ci_high = diff + z_crit * se_diff
+    return p_value, p_c, p_t, ci_low, ci_high
+
+
+def analyze_mean(c: np.ndarray, t: np.ndarray, alpha: float = 0.05) -> Tuple[float, float, float, float, float]:
+    n_c, n_t = len(c), len(t)
+    m_c, m_t = float(c.mean()), float(t.mean())
+    s_c, s_t = float(c.std(ddof=1)), float(t.std(ddof=1))
+    _, p_value = stats.ttest_ind(c, t, equal_var=False)
+
+    se_diff = np.sqrt(s_c**2 / max(n_c, 1) + s_t**2 / max(n_t, 1))
+    num = (s_c**2 / n_c + s_t**2 / n_t) ** 2
+    den = (s_c**2 / n_c) ** 2 / max(n_c - 1, 1) + (s_t**2 / n_t) ** 2 / max(n_t - 1, 1)
+    df_w = num / den if den > 0 else max(n_c + n_t - 2, 1)
+    t_crit = stats.t.ppf(1 - alpha / 2, df_w)
+    diff = m_t - m_c
+    ci_low = diff - t_crit * se_diff
+    ci_high = diff + t_crit * se_diff
+    return float(p_value), m_c, m_t, ci_low, ci_high
+
+
+def run_ab_analysis(
+    df: pd.DataFrame,
+    *,
+    metric_col: str,
+    version_col: str = "version",
+    core_type: str,
+    metric_name: str,
+    alpha: float = 0.05,
+) -> AbAnalysisResult:
+    work = df.copy()
+    work["_group"] = work[version_col].map(_normalize_version)
+    work = work[work["_group"].isin(["对照组", "实验组"])].dropna(subset=[metric_col])
+    c_vals = work.loc[work["_group"] == "对照组", metric_col].astype(float).values
+    t_vals = work.loc[work["_group"] == "实验组", metric_col].astype(float).values
+
+    if len(c_vals) < 2 or len(t_vals) < 2:
+        raise ValueError("对照组或实验组有效样本不足（至少各 2 条）。")
+
+    is_prop = core_type == "比例类" or set(np.unique(c_vals)).issubset({0, 1}) and set(np.unique(t_vals)).issubset({0, 1})
+
+    if is_prop:
+        p_value, val_c, val_t, ci_low, ci_high = analyze_proportion(c_vals, t_vals, alpha)
+        abs_diff = (val_t - val_c) * 100
+        rel_diff = (val_t - val_c) / val_c * 100 if val_c else 0.0
+        control_display, treatment_display = val_c * 100, val_t * 100
+        ci_low_pp, ci_high_pp = ci_low * 100, ci_high * 100
+        z_crit = stats.norm.ppf(1 - alpha / 2)
+        se_c = np.sqrt(val_c * (1 - val_c) / max(len(c_vals), 1))
+        se_t = np.sqrt(val_t * (1 - val_t) / max(len(t_vals), 1))
+        control_ci_low = (val_c - z_crit * se_c) * 100
+        control_ci_high = (val_c + z_crit * se_c) * 100
+        treatment_ci_low = (val_t - z_crit * se_t) * 100
+        treatment_ci_high = (val_t + z_crit * se_t) * 100
+    else:
+        p_value, val_c, val_t, ci_low, ci_high = analyze_mean(c_vals, t_vals, alpha)
+        abs_diff = val_t - val_c
+        rel_diff = abs_diff / val_c * 100 if val_c else 0.0
+        control_display, treatment_display = val_c, val_t
+        ci_low_pp, ci_high_pp = ci_low, ci_high
+        s_c = float(c_vals.std(ddof=1))
+        s_t = float(t_vals.std(ddof=1))
+        t_c = stats.t.ppf(1 - alpha / 2, max(len(c_vals) - 1, 1))
+        t_t = stats.t.ppf(1 - alpha / 2, max(len(t_vals) - 1, 1))
+        control_ci_low = val_c - t_c * s_c / np.sqrt(max(len(c_vals), 1))
+        control_ci_high = val_c + t_c * s_c / np.sqrt(max(len(c_vals), 1))
+        treatment_ci_low = val_t - t_t * s_t / np.sqrt(max(len(t_vals), 1))
+        treatment_ci_high = val_t + t_t * s_t / np.sqrt(max(len(t_vals), 1))
+
+    return AbAnalysisResult(
+        metric_type="比例类" if is_prop else "均值类",
+        metric_name=metric_name,
+        n_control=len(c_vals),
+        n_treatment=len(t_vals),
+        control_value=control_display,
+        treatment_value=treatment_display,
+        abs_diff=abs_diff,
+        rel_diff_pct=rel_diff,
+        p_value=float(p_value),
+        ci_low=ci_low_pp,
+        ci_high=ci_high_pp,
+        control_ci_low=control_ci_low,
+        control_ci_high=control_ci_high,
+        treatment_ci_low=treatment_ci_low,
+        treatment_ci_high=treatment_ci_high,
+        alpha=alpha,
+        significant=float(p_value) < alpha,
+    )
+
+
+def _split_experiment_rows(split_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """将分流结果规范为对照组/实验组（兼容 A 对照组、B 实验组等命名）。"""
+    out: List[Dict[str, Any]] = []
+    for r in split_rows:
+        grp = _normalize_version(r.get("version"))
+        if grp not in ("对照组", "实验组"):
+            continue
+        row = dict(r)
+        row["version"] = grp
+        out.append(row)
+    return out
+
+
+def generate_metric_dataset(
+    split_rows: List[Dict[str, Any]],
+    *,
+    core: Dict[str, Any],
+    core_type: str,
+    seed: int = 42,
+    north_star: Optional[str] = None,
+    experiment_days: int = 14,
+) -> pd.DataFrame:
+    """基于分流结果生成模拟指标数据（随机效应，不由用户指定提升幅度）。"""
+    rng = np.random.default_rng(seed)
+    exp_rows = _split_experiment_rows(split_rows)
+    if not exp_rows:
+        raise ValueError("分流结果中无对照组/实验组用户。")
+
+    # 随机生成实验效应（用于模拟数据生成，不参与检验设定）
+    if core_type == "比例类":
+        base = float(core.get("baseline_pct", 20.0)) / 100.0
+        mde = float(core.get("mde_pp", 2.0)) / 100.0
+        effect = rng.uniform(-mde, mde * 1.5)
+        p_control, p_treatment = base, min(0.999, max(0.001, base + effect))
+        treatment_lift = p_treatment - p_control
+    else:
+        base = float(core.get("baseline_mean", 100.0))
+        std = float(core.get("std", 15.0))
+        mde_pct = float(core.get("mde_abs", 5.0)) / max(base, 1e-6) * 100
+        effect_pct = rng.uniform(-mde_pct, mde_pct * 1.5)
+        p_control, p_treatment = base, base * (1 + effect_pct / 100.0)
+        treatment_lift = (p_treatment - p_control) / p_control if p_control else 0.0
+
+    records = []
+    exp_rows = sorted(
+        exp_rows,
+        key=lambda r: str(r.get("user_id") or r.get("unit_id") or ""),
+    )
+    n_exp = len(exp_rows)
+    for rank, r in enumerate(exp_rows):
+        grp = r["version"]
+        uid = r.get("user_id") or r.get("unit_id")
+        if core_type == "比例类":
+            p = p_treatment if grp == "实验组" else p_control
+            val = int(rng.random() < p)
+        else:
+            mu = p_treatment if grp == "实验组" else p_control
+            val = float(rng.normal(mu, std))
+        row: Dict[str, Any] = {
+            "user_id": uid,
+            "version": grp,
+            "metric_value": val,
+            "experiment_day": assign_experiment_day_by_rank(rank, n_exp, experiment_days),
+        }
+        if north_star:
+            row["north_star_value"] = _simulate_north_star_value(
+                rng,
+                north_star,
+                is_treatment=(grp == "实验组"),
+                treatment_lift=float(treatment_lift),
+            )
+        records.append(row)
+
+    return pd.DataFrame(records)
+
+
+def _north_star_kind(north_star: str) -> str:
+    if any(k in north_star for k in ("率", "转化", "留存")):
+        return "rate"
+    if any(k in north_star for k in ("总额", "成交", "GMV", "gmv")):
+        return "volume"
+    return "count"
+
+
+def _simulate_north_star_value(
+    rng: np.random.Generator,
+    north_star: str,
+    *,
+    is_treatment: bool,
+    treatment_lift: float,
+) -> float:
+    """模拟用户级北极星指标，与核心指标效应同向但独立抽样。"""
+    kind = _north_star_kind(north_star)
+    lift = treatment_lift * rng.uniform(0.25, 0.85) if is_treatment else 0.0
+
+    if kind == "rate":
+        defaults = {"下单转化率": 0.15, "留存率": 0.42}
+        base = defaults.get(north_star, 0.24)
+        prob = float(np.clip(base + lift, 0.001, 0.999))
+        return int(rng.random() < prob)
+
+    if kind == "volume":
+        base = 680.0
+        mu = max(1.0, base * (1.0 + lift))
+        return float(rng.lognormal(mean=np.log(mu), sigma=0.45))
+
+    defaults = {"月活跃用户数": 1.0, "页面浏览量": 95.0, "核心功能使用次数": 7.0}
+    base = defaults.get(north_star, 10.0)
+    mu = max(0.1, base * (1.0 + lift))
+    return float(rng.poisson(mu))
+
+
+def generate_guardrail_summaries(
+    split_rows: List[Dict[str, Any]],
+    guard_names: List[str],
+    *,
+    seed: int,
+    traffic_pct: int,
+) -> List[Dict[str, str]]:
+    """基于当前分流用户与流量档位，逐用户模拟护栏指标并聚合。"""
+    exp_rows = _split_experiment_rows(split_rows)
+    if not exp_rows or not guard_names:
+        return []
+
+    rows_out: List[Dict[str, str]] = []
+    for gi, name in enumerate(guard_names):
+        rng = np.random.default_rng(seed + 1000 + gi * 31 + int(traffic_pct) * 7)
+        base = float(rng.uniform(0.08, 0.22))
+        drift = float(rng.uniform(-0.04, 0.06))
+        p_control = base
+        p_treatment = float(np.clip(base + drift, 0.001, 0.999))
+
+        c_vals: List[int] = []
+        t_vals: List[int] = []
+        for r in exp_rows:
+            grp = r["version"]
+            val = int(rng.random() < (p_treatment if grp == "实验组" else p_control))
+            if grp == "对照组":
+                c_vals.append(val)
+            else:
+                t_vals.append(val)
+
+        bc = float(np.mean(c_vals)) if c_vals else 0.0
+        bt = float(np.mean(t_vals)) if t_vals else 0.0
+        rows_out.append(
+            {
+                "护栏指标": name,
+                "对照组": f"{bc * 100:.2f}%",
+                "实验组": f"{bt * 100:.2f}%",
+                "绝对差异": f"{(bt - bc) * 100:+.2f} pp",
+                "相对差异": f"{(bt - bc) / bc * 100:+.2f}%" if bc else "—",
+                "_n_control": len(c_vals),
+                "_n_treatment": len(t_vals),
+            }
+        )
+    return rows_out
+
+
+def _traffic_pct_from_experiment(ab_experiment: Dict[str, Any]) -> int:
+    plan = ab_experiment.get("traffic_plan", {})
+    treatment = int(round(float(plan.get("treatment_pct", 20))))
+    control = int(round(float(plan.get("control_pct", 20))))
+    return max(treatment, control)
+
+
+def _run_full_simulation(
+    split_rows: List[Dict[str, Any]],
+    *,
+    core: Dict[str, Any],
+    core_type: str,
+    seed: int,
+    guard_names: List[str],
+    traffic_pct: int,
+) -> pd.DataFrame:
+    metric_df = _generate_simulated_metric_data(
+        split_rows,
+        core=core,
+        core_type=core_type,
+        seed=seed,
+    )
+    if guard_names:
+        summaries = generate_guardrail_summaries(
+            split_rows,
+            guard_names,
+            seed=seed,
+            traffic_pct=traffic_pct,
+        )
+        st.session_state.ab_guardrail_summaries = summaries
+    else:
+        st.session_state.pop("ab_guardrail_summaries", None)
+    _persist_simulated_metric_data(metric_df)
+    return metric_df
+
+
+def _generate_simulated_metric_data(
+    split_rows: List[Dict[str, Any]],
+    *,
+    core: Dict[str, Any],
+    core_type: str,
+    seed: int,
+) -> pd.DataFrame:
+    sample = st.session_state.get("sample_result") or {}
+    north_star = st.session_state.get("north_star") or sample.get("north_star")
+    target_days, _ = planned_experiment_days(sample)
+    return generate_metric_dataset(
+        split_rows,
+        core=core,
+        core_type=core_type,
+        seed=seed,
+        north_star=str(north_star).strip() or None,
+        experiment_days=target_days,
+    )
+
+
+def _persist_simulated_metric_data(metric_df: pd.DataFrame) -> None:
+    sample = st.session_state.get("sample_result") or {}
+    target_days, _ = planned_experiment_days(sample)
+    st.session_state.ab_metric_data = _ensure_experiment_day_column(metric_df, target_days)
+    _invalidate_experiment_decision()
+    st.session_state.pop("ab_decision", None)
+    st.session_state.pop("ab_full_rollout", None)
+
+
+def _expand_traffic_and_simulate(
+    ab_experiment: Dict[str, Any],
+    target: int,
+    *,
+    core: Dict[str, Any],
+    core_type: str,
+    seed: int,
+) -> Dict[str, Any]:
+    updated = expand_seamless_ab_traffic(
+        ab_experiment,
+        treatment_pct=float(target),
+        control_pct=float(target),
+    )
+    split_rows = updated["split_result"]["rows"]
+    _run_full_simulation(
+        split_rows,
+        core=core,
+        core_type=core_type,
+        seed=seed,
+        guard_names=st.session_state.get("guardrail_metrics_list") or [],
+        traffic_pct=target,
+    )
+    st.session_state.ab_experiment = updated
+    at_day = int(st.session_state.get("ab_experiment_current_day") or 0)
+    st.session_state.ab_traffic_expand_flash = {
+        "treatment_pct": float(target),
+        "control_pct": float(target),
+        "at_day": at_day,
+    }
+    return updated
+
+
+def _merge_upload_with_split(df: pd.DataFrame, split_rows: List[Dict[str, Any]], id_col: str) -> pd.DataFrame:
+    split_df = pd.DataFrame(split_rows)
+    if "version" not in split_df.columns:
+        raise ValueError("分流结果缺少 version 列。")
+    key = "user_id" if "user_id" in split_df.columns else "unit_id"
+    merged = df.merge(split_df[[key, "version"]], left_on=id_col, right_on=key, how="inner", suffixes=("", "_split"))
+    if "version_split" in merged.columns:
+        merged["version"] = merged["version_split"]
+    return merged
+
+
+def _render_analysis_results(result: AbAnalysisResult):
+    st.markdown("##### 检验结果")
+    is_prop = result.metric_type == "比例类"
+    unit = "%" if is_prop else ""
+    diff_unit = " pp" if is_prop else ""
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric(f"对照组 · {result.metric_name}", f"{result.control_value:.2f}{unit}")
+    c2.metric(f"实验组 · {result.metric_name}", f"{result.treatment_value:.2f}{unit}")
+    c3.metric("样本量", f"{result.n_control:,} / {result.n_treatment:,}")
+
+    ci_pct = int((1 - result.alpha) * 100)
+    c4, c5, c6 = st.columns(3)
+    c4.metric("绝对差异", f"{result.abs_diff:+.2f}{diff_unit}")
+    c5.metric("相对差异", f"{result.rel_diff_pct:+.2f}%")
+    c6.metric("p 值", f"{result.p_value:.4f}")
+    ci_label = format_diff_ci_range(result.ci_low, result.ci_high, is_prop=is_prop)
+    ci_col, _ = st.columns([2, 3])
+    ci_col.metric(f"{ci_pct}% 置信区间（差值）", ci_label)
+    st.caption(
+        f"对照组 {ci_pct}% CI：{result.control_ci_low:.2f}{unit} ~ {result.control_ci_high:.2f}{unit} · "
+        f"实验组 {ci_pct}% CI：{result.treatment_ci_low:.2f}{unit} ~ {result.treatment_ci_high:.2f}{unit}"
+    )
+
+    if result.significant:
+        st.success(f"**结论：** {result.conclusion}")
+    else:
+        st.info(f"**结论：** {result.conclusion}")
+
+    fig, ax = plt.subplots(figsize=(7, 4))
+    vals = [result.control_value, result.treatment_value]
+    ax.bar(["对照组", "实验组"], vals, color=["#4C78A8", "#F58518"])
+    ax.set_ylabel(f"{result.metric_name} ({'%' if is_prop else ''})")
+    ax.set_title(result.metric_name)
+    ax.grid(True, axis="y", alpha=0.3)
+    fig.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)
+
+
+def _render_ab_traffic_overview(ab_experiment: Dict[str, Any], split_rows: List[Dict[str, Any]]) -> None:
+    plan = ab_experiment.get("traffic_plan", {})
+    mode = ab_experiment.get("mode")
+
+    st.markdown("##### 流量分配")
+    if mode == "seamless":
+        treatment_pct = int(round(float(plan.get("treatment_pct", 20))))
+        control_pct = int(round(float(plan.get("control_pct", 20))))
+        holdout_pct = int(round(float(plan.get("holdout_pct", 0))))
+        st.markdown(
+            f"计划流量实验组 {treatment_pct}% / 对照组 {control_pct}% / 不参与 {holdout_pct}%"
+        )
+        ap = plan.get("actual_pct", {})
+        c1, c2, c3 = st.columns(3)
+        c1.metric("实验组（实际）", f"{ap.get('实验组', 0):.1f}%")
+        c2.metric("对照组（实际）", f"{ap.get('对照组', 0):.1f}%")
+        c3.metric("不参与（实际）", f"{ap.get('不参与实验', 0):.1f}%")
+        exp_rows = _split_experiment_rows(split_rows)
+        n_pool = int(ab_experiment.get("n_users") or len(split_rows))
+        planned = ab_experiment.get("planned_total_sample") or planned_total_sample(
+            st.session_state.get("sample_result")
+        )
+        if exp_rows:
+            st.caption(
+                f"全量用户池 **{n_pool:,}** 人 · 进实验 **{len(exp_rows):,}** 人"
+                + (f" · 规划总样本 **{planned:,}**" if planned else "")
+                + "（无缝衔接下总样本 = 规划样本 ÷ 进实验流量占比）。"
+            )
+    else:
+        control_pct = float(plan.get("control_pct", 50.0))
+        treatment_pct = float(plan.get("treatment_pct", 50.0))
+        st.markdown(
+            f"计划流量实验组 {treatment_pct:.0f}% / 对照组 {control_pct:.0f}%"
+        )
+        exp_rows = _split_experiment_rows(split_rows)
+        n = len(exp_rows)
+        if n:
+            n_t = sum(1 for r in exp_rows if r["version"] == "实验组")
+            n_c = n - n_t
+            act_t = n_t / n * 100.0
+            act_c = n_c / n * 100.0
+        else:
+            ap = plan.get("actual_pct", {})
+            n_t = n_c = 0
+            act_t = float(ap.get("实验组", treatment_pct))
+            act_c = float(ap.get("对照组", control_pct))
+        c1, c2, c3 = st.columns(3)
+        c1.metric("实验组（实际）", f"{act_t:.1f}%")
+        c2.metric("对照组（实际）", f"{act_c:.1f}%")
+        c3.metric("入组用户", f"{n:,}" if n else "—")
+        if n:
+            st.caption(f"实验组 **{n_t:,}** 人 · 对照组 **{n_c:,}** 人（全量用户参与 A/B，无 holdout）")
+
+
+def _render_seamless_traffic_controls(
+    ab_experiment: Dict[str, Any],
+    *,
+    core: Dict[str, Any],
+    core_type: str,
+    seed: int,
+) -> None:
+    plan = ab_experiment.get("traffic_plan", {})
+    treatment_pct = int(round(float(plan.get("treatment_pct", 20))))
+    control_pct = int(round(float(plan.get("control_pct", 20))))
+    current = max(treatment_pct, control_pct)
+
+    st.caption("扩大流量后将自动按当前随机种子生成模拟数据并完成统计分析。")
+    btn_cols = st.columns(3)
+    for col, target in zip(btn_cols, (30, 40, 50)):
+        with col:
+            disabled = current >= target
+            if st.button(
+                f"扩大流量至 {target}%/{target}%",
+                key=f"ab_expand_traffic_{target}",
+                disabled=disabled,
+            ):
+                try:
+                    _expand_traffic_and_simulate(
+                        ab_experiment,
+                        target,
+                        core=core,
+                        core_type=core_type,
+                        seed=seed,
+                    )
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(str(exc))
+
+
+def render_ab_experiment_simulation(ab_experiment: Dict[str, Any]):
+    mode_label = ab_experiment.get("mode_label", ab_experiment.get("mode"))
+    plan = ab_experiment.get("traffic_plan", {})
+    split = ab_experiment.get("split_result", {})
+    split_rows = split.get("rows", [])
+    core = st.session_state.get("core_metric") or {}
+    sample = st.session_state.get("sample_result") or {}
+    core_name = core.get("name") or sample.get("core_metric_name") or "核心指标"
+    core_type = core.get("type") or sample.get("metric_type") or "比例类"
+    alpha = float(sample.get("alpha", 0.05))
+
+    head_l, head_r = st.columns([5, 1])
+    with head_l:
+        st.success(f"**{mode_label}** · 实验已就绪")
+    with head_r:
+        if st.button("重新选择实验模式", key="reset_ab_transition_btn", help="返回修改无缝衔接 / 独立启动方式"):
+            from ab_transition import reset_ab_transition_choice
+
+            reset_ab_transition_choice()
+            st.rerun()
+
+    _render_ab_traffic_overview(ab_experiment, split_rows)
+
+    target_days, period_configured = planned_experiment_days(sample)
+
+    st.markdown("##### 数据来源")
+    st.caption(
+        f"决策指标：**{core_name}**（{core_type}）· 先配置数据与放量，"
+        "再推进实验天数；分析结果随累计样本自动更新。"
+    )
+
+    data_source = st.radio(
+        "数据来源",
+        ["生成模拟数据", "上传 CSV"],
+        horizontal=True,
+        key="ab_sim_data_source",
+    )
+
+    metric_df: Optional[pd.DataFrame] = None
+
+    if data_source == "上传 CSV":
+        north_name = st.session_state.get("north_star") or (st.session_state.get("sample_result") or {}).get("north_star") or ""
+        st.markdown(
+            "CSV 需含 **user_id**（或与分流一致的 ID 列）、**metric_value**（决策指标；"
+            "比例类为 0/1）。"
+            + (f"可选 **{north_name}** 或 **north_star_value**（北极星指标）。" if north_name else "")
+            + " 可选 **date** / **day**（按日趋势）。可含 **version** 列。"
+        )
+        uploaded = st.file_uploader("上传实验数据 CSV", type=["csv"], key="ab_sim_csv")
+        if uploaded is not None:
+            raw = pd.read_csv(uploaded)
+            id_col = "user_id" if "user_id" in raw.columns else ("unit_id" if "unit_id" in raw.columns else None)
+            metric_col = None
+            for cand in [core_name, "metric_value", "metric", "value", "converted"]:
+                if cand in raw.columns:
+                    metric_col = cand
+                    break
+            north_col = None
+            for cand in [north_name, "north_star_value", "north_star"]:
+                if cand and cand in raw.columns:
+                    north_col = cand
+                    break
+            if id_col is None:
+                st.error("CSV 需包含 **user_id** 或 **unit_id** 列。")
+                return
+            if metric_col is None:
+                st.error(f"CSV 需包含指标列（如 **metric_value** 或 **{core_name}**）。")
+                return
+            rename_map = {metric_col: "metric_value"}
+            if north_col:
+                rename_map[north_col] = "north_star_value"
+            prepared = raw.rename(columns=rename_map)
+            if "version" in prepared.columns:
+                metric_df = prepared
+            else:
+                metric_df = _merge_upload_with_split(prepared, split_rows, id_col)
+            st.session_state.ab_metric_data = _ensure_experiment_day_column(
+                metric_df, target_days
+            )
+            _invalidate_experiment_decision()
+            st.dataframe(metric_df.head(15), use_container_width=True, hide_index=True)
+    else:
+        seed = st.number_input("随机种子（可复现）", min_value=0, max_value=99999, value=42, step=1, key="ab_sim_seed")
+        sim_seed = int(seed)
+        if ab_experiment.get("mode") == "seamless":
+            _render_seamless_traffic_controls(
+                ab_experiment,
+                core=core,
+                core_type=core_type,
+                seed=sim_seed,
+            )
+        if st.button("生成模拟数据并分析", type="primary", key="ab_sim_generate"):
+            try:
+                _run_full_simulation(
+                    split_rows,
+                    core=core,
+                    core_type=core_type,
+                    seed=sim_seed,
+                    guard_names=st.session_state.get("guardrail_metrics_list") or [],
+                    traffic_pct=_traffic_pct_from_experiment(ab_experiment),
+                )
+            except ValueError as e:
+                st.error(str(e))
+                return
+        elif st.session_state.get("ab_metric_data") is not None:
+            metric_df = st.session_state.ab_metric_data
+            st.caption("当前使用已生成的模拟数据；修改种子后点击「生成模拟数据并分析」可重新生成。")
+            st.dataframe(metric_df.head(15), use_container_width=True, hide_index=True)
+
+    metric_df = st.session_state.get("ab_metric_data")
+    has_data = metric_df is not None and not metric_df.empty
+    current_day = _sync_ab_experiment_runtime(target_days)
+    can_finish = bool(
+        has_data
+        and current_day >= target_days
+        and st.session_state.get("ab_analysis_completed")
+    )
+    _render_experiment_runtime_panel(
+        target_days=target_days,
+        configured=period_configured,
+        has_data=has_data,
+        can_finish=can_finish,
+        ab_experiment=st.session_state.get("ab_experiment") or ab_experiment,
+    )
+    current_day = _sync_ab_experiment_runtime(target_days)
+
+    if not has_data:
+        st.info("请先 **生成模拟数据** 或 **上传 CSV**，再推进实验天数。")
+        return
+
+    if current_day <= 0:
+        return
+
+    st.markdown("##### 检验结果")
+
+    analysis_df = _filter_metric_by_current_day(
+        metric_df, current_day=current_day, experiment_days=target_days
+    )
+    if analysis_df.empty:
+        st.warning("当前运行天数下尚无可用样本，请继续推进实验天数。")
+        return
+
+    planned_total = (
+        ab_experiment.get("planned_total_sample")
+        or sample.get("total_sample")
+        or planned_total_sample(sample)
+    )
+    planned_text = f" · 规划总样本 **{planned_total:,}**" if planned_total else ""
+    reach_text = ""
+    if planned_total and current_day >= target_days:
+        reach_text = (
+            " · 已达建议周期"
+            if len(analysis_df) >= planned_total
+            else f" · 距规划还差 **{max(0, planned_total - len(analysis_df)):,}**"
+        )
+    st.caption(
+        f"当前按 **第 {current_day} 天** 累计样本分析（"
+        f"已纳入 **{len(analysis_df):,}** 条，占明细 "
+        f"{len(analysis_df) / len(metric_df) * 100:.0f}%"
+        f"{planned_text}{reach_text}）。"
+        " 明细仅含对照组/实验组，按日均匀累计进组。"
+    )
+
+    version_col = "version" if "version" in analysis_df.columns else None
+    if version_col is None:
+        st.error("数据中缺少分组信息（version 列或与分流合并失败）。")
+        return
+
+    try:
+        result = run_ab_analysis(
+            analysis_df,
+            metric_col="metric_value",
+            version_col=version_col,
+            core_type=core_type,
+            metric_name=core_name,
+            alpha=alpha,
+        )
+    except ValueError as e:
+        st.error(str(e))
+        return
+
+    st.session_state.ab_analysis_completed = True
+    st.session_state.ab_analysis_result = analysis_result_to_dict(result)
+    cache_north_star_trend_from_session()
+    _render_analysis_results(result)
+
+    guards = st.session_state.get("guardrail_metrics_list") or []
+    if guards and data_source == "生成模拟数据":
+        st.markdown("##### 护栏指标（模拟）")
+        traffic_pct = _traffic_pct_from_experiment(ab_experiment)
+        guard_rows = st.session_state.get("ab_guardrail_summaries")
+        if not guard_rows:
+            guard_rows = generate_guardrail_summaries(
+                split_rows,
+                guards,
+                seed=int(st.session_state.get("ab_sim_seed", 42)),
+                traffic_pct=traffic_pct,
+            )
+        st.caption(
+            f"护栏指标基于 **{traffic_pct}%** 流量档位下的分流用户模拟生成"
+            f"（对照/实验样本随放量变化）。"
+        )
+        rules = ensure_guardrail_rules(guards, st.session_state.get("guardrail_rules"))
+        display_rows = [
+            enrich_guardrail_row(row, rules.get(str(row.get("护栏指标", "")), default_rule_for_metric(str(row.get("护栏指标", "")))))
+            for row in guard_rows
+        ]
+        st.session_state.ab_guardrail_display_rows = display_rows
+        st.dataframe(pd.DataFrame(display_rows), use_container_width=True, hide_index=True)
