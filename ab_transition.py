@@ -350,6 +350,8 @@ def reset_ab_transition_choice():
     st.session_state.pop("ab_analysis_completed", None)
     st.session_state.pop("ab_metric_data", None)
     st.session_state.pop("ab_analysis_result", None)
+    st.session_state.pop("ab_core_metrics_analyses", None)
+    st.session_state.pop("ab_inference_overrides", None)
     st.session_state.pop("ab_north_star_trend", None)
     st.session_state.pop("ab_guardrail_display_rows", None)
     st.session_state.pop("ab_experiment_current_day", None)

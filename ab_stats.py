@@ -212,8 +212,52 @@ def assign_experiment_day(user_id: Any, experiment_days: int) -> int:
     return (hash(str(user_id)) % days) + 1
 
 
+def core_metric_column(metric_name: str) -> str:
+    """核心指标在明细表中的列名。"""
+    return f"core_metric__{metric_name}"
+
+
+def north_star_metric_kind(north_star: str) -> str:
+    """北极星指标聚合/模拟类型。"""
+    name = str(north_star or "")
+    if any(k in name for k in ("率", "转化", "留存")):
+        return "rate"
+    if any(k in name for k in ("总额", "成交", "GMV", "gmv")):
+        return "volume"
+    if any(k in name for k in ("用户数", "人数", "MAU", "mau", "DAU", "dau")):
+        return "user_count"
+    return "count"
+
+
 def planned_experiment_days(sample: Optional[Dict[str, Any]]) -> Tuple[int, bool]:
     """返回 (计划天数, 是否已在样本量计算中显式设定)。"""
     if sample and sample.get("experiment_days"):
         return int(sample["experiment_days"]), True
     return 14, False
+
+
+def ab_business_metric_start_day(
+    *,
+    transition_mode: Optional[str] = None,
+    rollout_hours: float = 0.0,
+    gray_validation_hours: float = 0.0,
+) -> int:
+    """业务指标开始施加组间效应的实验日（此前为灰度，不检验核心/北极星）。"""
+    if transition_mode != "seamless":
+        return 0
+    hours = rollout_hours if rollout_hours > 0 else gray_validation_hours
+    if hours > 0:
+        return max(0, int(math.ceil(hours / 24.0)))
+    return 0
+
+
+def ab_business_metric_start_day_from_session(session_state: Any) -> int:
+    mode = session_state.get("ab_transition_mode")
+    hours = float(session_state.get("rollout_total_elapsed_hours", 0.0))
+    gv = (session_state.get("experiment_launch_config") or {}).get("gray_validation_stage") or {}
+    gv_hours = float(gv.get("hours", 0) or 0)
+    return ab_business_metric_start_day(
+        transition_mode=mode,
+        rollout_hours=hours,
+        gray_validation_hours=gv_hours,
+    )

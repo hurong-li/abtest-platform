@@ -7,6 +7,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 from scipy import stats
 
 from ab_stats import (
@@ -15,19 +16,31 @@ from ab_stats import (
     calc_sample_size_mean,
     calc_sample_size_proportion,
     calc_total_sample,
-    parse_version_count,
+)
+from workflow_nav import (
+    go_to_workflow_step,
+    render_workflow_scroll_anchor,
+    render_workflow_scroll_to_top_if_needed,
+    request_workflow_scroll_to_top,
 )
 from aa_test import render_aa_test
 from ab_simulation import render_ab_experiment_simulation
 from ab_transition import get_formal_split_result
 from experiment_launch import render_experiment_launch
-from experiment_report import render_experiment_report_sections
-from rollout_simulation import CHANGE_TYPES
+from experiment_report import render_experiment_report_sections, render_statistical_analysis_page
+from change_type_ui import render_change_type_selector
+from rollout_simulation import (
+    CHANGE_TYPES,
+    CODE_QUALITY_SCORE_INTRO,
+    change_type_reference_rows,
+    code_quality_score_formula_html,
+)
 from metric_config import (
     render_decision_metric_params,
     render_metric_config,
     render_metrics_summary,
     get_metrics_step_status,
+    request_metrics_safe_navigation,
 )
 from splitting import (
     EXPERIMENT_UNITS,
@@ -54,6 +67,8 @@ st.set_page_config(page_title="A/B 测试分析", layout="wide")
 
 if "page" not in st.session_state:
     st.session_state.page = "welcome"
+if "welcome_panel_open" not in st.session_state:
+    st.session_state.welcome_panel_open = True
 
 WORKFLOW_GROUPS: List[Tuple[str, str, List[Tuple[str, str]]]] = [
     (
@@ -79,6 +94,7 @@ WORKFLOW_GROUPS: List[Tuple[str, str, List[Tuple[str, str]]]] = [
         "analysis",
         "📈 结果分析",
         [
+            ("stats", "📊 统计检验"),
             ("export", "📄 报告导出"),
         ],
     ),
@@ -92,6 +108,7 @@ STEP_TITLES: Dict[str, str] = {
     "aa": "AA 测试",
     "launch": "灰度启动",
     "sim": "开启 A/B 实验",
+    "stats": "统计检验",
     "export": "报告导出",
 }
 
@@ -197,6 +214,7 @@ def _render_sidebar_header():
         st.markdown('<div class="sidebar-back-arrow">', unsafe_allow_html=True)
         if st.button("←", key="sidebar_back_home", help="返回首页"):
             st.session_state.page = "welcome"
+            st.session_state.welcome_panel_open = True
             st.session_state.pop("declined", None)
             st.rerun()
         st.markdown("</div>", unsafe_allow_html=True)
@@ -223,7 +241,61 @@ def render_author_header():
         st.markdown(f"开发者 · **{AUTHOR_PEN_NAME}**")
 
 
+def _show_center_toast(message: str, *, duration_ms: int = 3000) -> None:
+    """屏幕中央短暂提示，自动消失。"""
+    safe = message.replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ")
+    components.html(
+        f"""
+        <script>
+        (function () {{
+            var doc = window.parent.document;
+            var existing = doc.getElementById("abtest-center-toast");
+            if (existing) {{
+                existing.remove();
+            }}
+            var el = doc.createElement("div");
+            el.id = "abtest-center-toast";
+            el.textContent = "{safe}";
+            el.style.cssText = [
+                "position:fixed",
+                "top:50%",
+                "left:50%",
+                "transform:translate(-50%,-50%)",
+                "background:rgba(49,51,63,0.94)",
+                "color:#fff",
+                "padding:18px 32px",
+                "border-radius:12px",
+                "font-size:16px",
+                "line-height:1.5",
+                "z-index:999999",
+                "box-shadow:0 8px 32px rgba(0,0,0,0.2)",
+                "pointer-events:none",
+                "text-align:center",
+                "max-width:90vw",
+                "opacity:1",
+                "transition:opacity 0.4s ease",
+            ].join(";");
+            doc.body.appendChild(el);
+            setTimeout(function () {{
+                el.style.opacity = "0";
+            }}, {max(duration_ms - 400, 0)});
+            setTimeout(function () {{
+                if (el.parentNode) {{
+                    el.parentNode.removeChild(el);
+                }}
+            }}, {duration_ms});
+        }})();
+        </script>
+        """,
+        height=0,
+        width=0,
+    )
+
+
 def render_welcome():
+    if st.session_state.pop("welcome_toast_pending", False):
+        _show_center_toast("暂不开启，可随时点击 Yes 开启")
+
     st.markdown(
         """
         <style>
@@ -240,6 +312,18 @@ def render_welcome():
     )
 
     render_author_header()
+
+    if not st.session_state.get("welcome_panel_open", True):
+        st.markdown("<div style='height: 28vh'></div>", unsafe_allow_html=True)
+        _, center, _ = st.columns([1, 0.6, 1])
+        with center:
+            if st.button("Yes", type="primary", use_container_width=True, key="welcome_yes_after_dismiss"):
+                st.session_state.page = "app"
+                st.session_state.welcome_panel_open = True
+                request_workflow_scroll_to_top()
+                st.rerun()
+        return
+
     st.markdown("<div style='height: 20vh'></div>", unsafe_allow_html=True)
 
     _, center, _ = st.columns([1, 1.1, 1])
@@ -249,13 +333,14 @@ def render_welcome():
         with yes_col:
             if st.button("Yes", type="primary", use_container_width=True):
                 st.session_state.page = "app"
+                st.session_state.welcome_panel_open = True
+                request_workflow_scroll_to_top()
                 st.rerun()
         with no_col:
             if st.button("No", use_container_width=True):
-                st.session_state.declined = True
-
-        if st.session_state.get("declined"):
-            st.warning("你已选择暂不开启，可随时点击 Yes 进入。")
+                st.session_state.welcome_panel_open = False
+                st.session_state.welcome_toast_pending = True
+                st.rerun()
 
 
 EXPERIMENT_DURATION_HELP = "实验通常需要覆盖一个完整周期（如7天）以消除周期性偏差"
@@ -266,15 +351,15 @@ def _parse_experiment_design_from_state() -> Tuple[str, bool, Optional[int], Opt
     is_multi_arm = exp_design == "多实验组 AB 实验"
     if not is_multi_arm:
         return exp_design, False, 2, None
-    version_count = parse_version_count(
-        str(st.session_state.get("version_count_input", "")), True
-    )
-    if version_count == -1:
-        return exp_design, True, None, "版本数请输入有效整数。"
-    if version_count == -2:
-        return exp_design, True, None, "多实验组版本数至少为 3。"
-    if version_count is None:
+    raw = st.session_state.get("version_count_num")
+    if raw is None:
         return exp_design, True, None, "多实验组请填写版本数（至少 3）。"
+    try:
+        version_count = int(raw)
+    except (TypeError, ValueError):
+        return exp_design, True, None, "版本数请输入有效整数。"
+    if version_count < 3:
+        return exp_design, True, None, "多实验组版本数至少为 3。"
     return exp_design, True, version_count, None
 
 
@@ -296,11 +381,15 @@ def render_experiment_basic_config():
     )
     is_multi_arm = exp_design == "多实验组 AB 实验"
     if is_multi_arm:
-        st.text_input(
+        if "version_count_num" not in st.session_state:
+            st.session_state.version_count_num = 3
+        st.number_input(
             "版本数",
-            placeholder="例如 3 表示 A / B / C 共 3 个版本",
-            key="version_count_input",
-            help="多实验组至少 3 个版本，必填。",
+            min_value=3,
+            max_value=12,
+            step=1,
+            key="version_count_num",
+            help="多实验组至少 3 个版本。修改后下方「自定义版本名称」框数量会自动更新。",
         )
         _, _, _, design_err = _parse_experiment_design_from_state()
         if design_err:
@@ -351,7 +440,20 @@ def render_experiment_basic_config():
     labels = _resolve_variant_labels(default_labels, n_variants)
     st.markdown("---")
     st.markdown("##### 改动类型（各实验组）")
-    st.caption("对照组无改动；以下为每个实验组单独配置，用于灰度阶段技术模拟。")
+    st.caption(
+        "对照组无改动；每个实验组须选择一种改动类型（用于灰度技术模拟）。"
+        " 点击当前类型展开列表，**悬停**各选项可查看定义与案例。"
+    )
+    with st.expander("改动类型说明文档", expanded=False):
+        st.dataframe(
+            pd.DataFrame(change_type_reference_rows()),
+            use_container_width=True,
+            hide_index=True,
+        )
+        st.caption(
+            "请按实际改动选择最匹配的类型，便于灰度风险评估与实验归档检索。"
+        )
+
     treatment_configs: List[Dict[str, Any]] = []
     for i in range(1, n_variants):
         label = labels[i]
@@ -362,8 +464,15 @@ def render_experiment_basic_config():
         if cq_key not in st.session_state:
             st.session_state[cq_key] = 80
         with st.expander(version_display_label(label), expanded=(n_variants <= 3)):
-            st.selectbox("改动类型", CHANGE_TYPES, key=ct_key)
-            st.slider("代码质量评分", 0, 100, key=cq_key)
+            render_change_type_selector(ct_key=ct_key, label="改动类型")
+            st.slider(
+                "代码质量评分",
+                0,
+                100,
+                key=cq_key,
+                help=CODE_QUALITY_SCORE_INTRO,
+            )
+            st.markdown(code_quality_score_formula_html(), unsafe_allow_html=True)
         treatment_configs.append(
             {
                 "variant_index": i,
@@ -371,8 +480,7 @@ def render_experiment_basic_config():
                 "code_quality": int(st.session_state[cq_key]),
             }
         )
-    st.session_state.experiment_basic_
-    variant_labels = labels
+    st.session_state.experiment_basic_variant_labels = labels
     st.session_state.experiment_basic_treatment_configs = treatment_configs
 
 
@@ -455,14 +563,6 @@ def render_sample_calculator():
         m1.metric("每组样本量", f"{n:,}")
         m2.metric("总样本量", f"{total_sample:,}" if total_sample else "—")
         m3.metric("核心指标", result.get("core_metric_name", "—"))
-        if result.get("experiment_days"):
-            st.success(
-                f"实验周期 **{result['experiment_days']}** 天"
-                f"（按流量折算 {result.get('raw_experiment_days', 0):.1f} 天，"
-                f"最短 7 天）· 将在 **开启 A/B 实验** 中作为运行周期。"
-            )
-        else:
-            st.caption("尚未计算实验周期 · 请在下方填写日均流量并点击「计算实验周期」。")
 
         st.markdown("---")
         st.markdown("##### 实验周期预估")
@@ -1166,7 +1266,14 @@ def _workflow_step_ready(step_key: str) -> Tuple[bool, str]:
         return True, ""
 
     if step_key == "metrics":
-        return get_metrics_step_status()
+        ready, msg = get_metrics_step_status()
+        if not ready:
+            return False, msg
+        from metric_config import metrics_config_has_unsaved_changes
+
+        if metrics_config_has_unsaved_changes():
+            return False, "您有未保存的修改，请先点击「保存指标配置」。"
+        return True, ""
 
     if step_key == "calc":
         if not st.session_state.get("metrics_configured"):
@@ -1233,9 +1340,14 @@ def _workflow_step_ready(step_key: str) -> Tuple[bool, str]:
             return False, "请生成或上传实验数据，推进实验天数并完成累计分析。"
         return True, ""
 
+    if step_key == "stats":
+        if not st.session_state.get("ab_analysis_result"):
+            return False, "请先在「开启 A/B 实验」中完成实验、推进样本并完成累计分析。"
+        return True, ""
+
     if step_key == "export":
         if not st.session_state.get("ab_analysis_result"):
-            return False, "请先在「开启 A/B 实验」中完成实验并结束决策流程。"
+            return False, "请先在「统计检验」中查看分析结果，再导出报告。"
         return True, ""
 
     return False, "请先完成当前步骤。"
@@ -1259,9 +1371,10 @@ def render_workflow_next_step(current_step: str):
             use_container_width=True,
             key=f"workflow_next_{current_step}",
         ):
-            st.session_state.workflow_step = next_step
-            st.session_state.workflow_group = _workflow_group_id(next_step)
-            st.rerun()
+            if request_metrics_safe_navigation(
+                next_step, group_id=_workflow_group_id(next_step)
+            ):
+                go_to_workflow_step(next_step, group_id=_workflow_group_id(next_step))
     else:
         st.button(
             f"进入下一步：{next_title} →",
@@ -1283,7 +1396,10 @@ def render_report_export():
     if render_experiment_report_sections():
         has_any = True
     elif st.session_state.get("ab_experiment"):
-        st.info("完成 **开启 A/B 实验** 中的数据分析后，本页将展示检验摘要与 **最终决策** 模块。")
+        st.info(
+            "完成 **开启 A/B 实验** 并在 **统计检验** 中确认结果后，"
+            "本页将汇总北极星趋势、护栏与 **最终决策**。"
+        )
 
     history = st.session_state.get("final_decision_history") or []
     if history:
@@ -1295,7 +1411,13 @@ def render_report_export():
             )
 
     if not has_any:
-        st.info("暂无可展示内容。请先在 **开启 A/B 实验** 中完成数据分析。")
+        st.info("暂无可展示内容。请先在 **开启 A/B 实验** 中完成分析，并在 **统计检验** 中查看结果。")
+
+
+def render_statistical_analysis():
+    if not render_statistical_analysis_page():
+        return
+    st.caption("确认统计结论后，可进入 **报告导出** 汇总业务决策与实验记录。")
 
 
 def render_workflow_sidebar() -> str:
@@ -1321,9 +1443,8 @@ def render_workflow_sidebar() -> str:
                 type="primary" if is_current else "secondary",
             ):
                 if not is_current:
-                    st.session_state.workflow_step = key
-                    st.session_state.workflow_group = gid
-                    st.rerun()
+                    if request_metrics_safe_navigation(key, group_id=gid):
+                        go_to_workflow_step(key, group_id=gid)
             st.sidebar.markdown("</div>", unsafe_allow_html=True)
 
     st.session_state.workflow_group = _workflow_group_id(current_step)
@@ -1333,6 +1454,7 @@ def render_workflow_sidebar() -> str:
 def render_app():
     _render_sidebar_header()
     step_key = render_workflow_sidebar()
+    render_workflow_scroll_anchor()
     st.title(_workflow_page_title(step_key))
 
     if step_key == "basic":
@@ -1349,10 +1471,13 @@ def render_app():
         render_experiment_launch()
     elif step_key == "sim":
         render_simulation()
+    elif step_key == "stats":
+        render_statistical_analysis()
     elif step_key == "export":
         render_report_export()
 
     render_workflow_next_step(step_key)
+    render_workflow_scroll_to_top_if_needed()
 
 
 if st.session_state.page == "welcome":

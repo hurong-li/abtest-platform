@@ -6,10 +6,20 @@ import math
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from ab_stats import assign_experiment_day, assign_experiment_days_cumulative
+from ab_stats import (
+    ab_business_metric_start_day_from_session,
+    assign_experiment_day,
+    assign_experiment_days_cumulative,
+    north_star_metric_kind,
+    planned_experiment_days,
+)
 import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
+
+from metric_config import render_inference_method_map_help
+from rollout_simulation import change_type_detail_lines, change_type_reference_rows
+from plot_style import configure_matplotlib_cjk
 
 FINAL_DECISION_OPTIONS: List[Dict[str, str]] = [
     {
@@ -61,19 +71,11 @@ def _experiment_days_for_trend() -> int:
 
 
 def _gray_days_for_trend() -> int:
-    hours = float(st.session_state.get("rollout_total_elapsed_hours", 0.0))
-    if hours > 0:
-        return max(1, int(math.ceil(hours / 24.0)))
-    gv = (st.session_state.get("experiment_launch_config") or {}).get("gray_validation_stage") or {}
-    return max(1, int(math.ceil(float(gv.get("hours", 6)) / 24.0)))
+    return ab_business_metric_start_day_from_session(st.session_state)
 
 
 def _north_star_kind(north_star: str) -> str:
-    if any(k in north_star for k in ("率", "转化", "留存")):
-        return "rate"
-    if any(k in north_star for k in ("总额", "成交", "GMV", "gmv")):
-        return "volume"
-    return "count"
+    return north_star_metric_kind(north_star)
 
 
 def _assign_experiment_day(user_id: Any, experiment_days: int) -> int:
@@ -108,6 +110,53 @@ def _resolve_metric_days(df: pd.DataFrame, experiment_days: int) -> pd.Series:
     return assign_experiment_days_cumulative(df, experiment_days, id_col=id_col)
 
 
+def _normalize_metric_group(val: Any) -> Optional[str]:
+    key = str(val).strip().lower()
+    aliases = {
+        "对照组": "对照组",
+        "control": "对照组",
+        "a": "对照组",
+        "0": "对照组",
+        "实验组": "实验组",
+        "treatment": "实验组",
+        "b": "实验组",
+        "1": "实验组",
+    }
+    if key in aliases:
+        return aliases[key]
+    text = str(val).strip()
+    if "对照组" in text:
+        return "对照组"
+    if "实验组" in text:
+        return "实验组"
+    return aliases.get(key)
+
+
+def _aggregate_north_star(values: pd.Series, *, kind: str) -> float:
+    if values.empty:
+        return float("nan")
+    if kind == "rate":
+        return float(values.mean() * 100.0)
+    if kind in ("volume", "user_count"):
+        return float(values.sum())
+    return float(values.mean())
+
+
+def _format_north_star_value(value: float, *, kind: str) -> str:
+    if kind == "rate":
+        return f"{value:.2f}%"
+    if kind == "user_count":
+        return f"{int(round(value)):,}"
+    if kind == "volume":
+        return f"{value:,.2f}"
+    return f"{value:.2f}"
+
+
+def _north_star_trend_is_daily(kind: str) -> bool:
+    """成交总额等 volume 类按单日进组 GMV 展示，避免累计曲线单调上升。"""
+    return kind == "volume"
+
+
 def compute_north_star_trend_from_data(
     metric_df: pd.DataFrame,
     *,
@@ -116,8 +165,9 @@ def compute_north_star_trend_from_data(
     gray_days: int,
     value_col: str = "north_star_value",
     max_day: Optional[int] = None,
+    version_col: str = "version",
 ) -> pd.DataFrame:
-    """从实验明细数据按日聚合北极星指标。"""
+    """输出对照组/实验组北极星趋势；比例类为累计，GMV 等为单日。"""
     if value_col not in metric_df.columns:
         return pd.DataFrame()
     work = metric_df.dropna(subset=[value_col]).copy()
@@ -125,17 +175,54 @@ def compute_north_star_trend_from_data(
         return pd.DataFrame()
 
     experiment_days = max(1, experiment_days)
-    gray_days = max(1, min(gray_days, experiment_days))
+    gray_days = max(0, min(int(gray_days), experiment_days))
     last_day = min(experiment_days, max_day) if max_day else experiment_days
     work["_day"] = _resolve_metric_days(work, experiment_days)
     kind = _north_star_kind(north_star)
+    daily_trend = _north_star_trend_is_daily(kind)
 
+    if version_col in work.columns:
+        work["_group"] = work[version_col].map(_normalize_metric_group)
+        work = work[work["_group"].isin(["对照组", "实验组"])]
+        if work.empty:
+            return pd.DataFrame()
+
+        rows: List[Dict[str, Any]] = []
+        for day in range(1, last_day + 1):
+            if daily_trend:
+                day_slice = work[work["_day"] == day]
+            else:
+                day_slice = work[work["_day"] <= day]
+            if day_slice.empty:
+                continue
+            for group in ("对照组", "实验组"):
+                group_vals = day_slice.loc[day_slice["_group"] == group, value_col]
+                if group_vals.empty:
+                    continue
+                rows.append(
+                    {
+                        "day": day,
+                        "date": f"第 {day} 天",
+                        "phase": "灰度验证" if gray_days > 0 and day <= gray_days else "A/B 实验",
+                        "group": group,
+                        "value": (
+                            int(round(_aggregate_north_star(group_vals, kind=kind)))
+                            if kind == "user_count"
+                            else round(_aggregate_north_star(group_vals, kind=kind), 2)
+                        ),
+                    }
+                )
+        return pd.DataFrame(rows)
+
+    # 无分组列时降级：按进组日 cohort 单日合计（非 A/B 对比）
     if kind == "rate":
         daily = work.groupby("_day")[value_col].mean() * 100.0
-    else:
+    elif kind == "volume":
         daily = work.groupby("_day")[value_col].sum()
+    else:
+        daily = work.groupby("_day")[value_col].mean()
 
-    rows: List[Dict[str, Any]] = []
+    rows = []
     for day in range(1, last_day + 1):
         if day not in daily.index:
             continue
@@ -143,7 +230,8 @@ def compute_north_star_trend_from_data(
             {
                 "day": day,
                 "date": f"第 {day} 天",
-                "phase": "灰度验证" if day <= gray_days else "A/B 实验",
+                "phase": "灰度验证" if gray_days > 0 and day <= gray_days else "A/B 实验",
+                "group": "全量",
                 "value": round(float(daily.loc[day]), 2),
             }
         )
@@ -151,7 +239,12 @@ def compute_north_star_trend_from_data(
 
 
 def _north_star_display_unit(north_star: str) -> str:
-    return "%" if _north_star_kind(north_star) == "rate" else ""
+    kind = _north_star_kind(north_star)
+    if kind == "rate":
+        return "%"
+    if kind == "user_count":
+        return " 人"
+    return ""
 
 
 def cache_north_star_trend_from_session() -> None:
@@ -197,41 +290,100 @@ def render_north_star_trend_section() -> bool:
         for c in ("experiment_day", "day", "date", "dt", "timestamp")
     )
 
-    st.markdown(f"##### 北极星指标 · {north}")
-    st.caption(
-        "根据实验明细数据按日聚合计算。"
-        + ("含 CSV 日期列。" if has_date_col else "无日期列时按用户 ID 顺序模拟按日累计进组。")
-        + " 虚线后为 A/B 实验阶段。"
-    )
+    is_ab_trend = "group" in trend_df.columns and set(trend_df["group"].unique()) >= {"对照组", "实验组"}
 
+    st.markdown(f"##### 北极星指标 · {north}")
+    kind = _north_star_kind(north)
+    daily_trend = _north_star_trend_is_daily(kind)
+    user_count_note = (
+        " 用户明细为 0/1（当月是否活跃），趋势图为各组累计活跃人数。"
+        if kind == "user_count"
+        else ""
+    )
+    volume_note = (
+        " GMV/成交总额按**单日**进组用户汇总（非累计），便于观察组间日度差异。"
+        if daily_trend
+        else ""
+    )
+    if is_ab_trend:
+        trend_scope = (
+            "按实验日单日：第 N 天展示当日进组用户的对照组/实验组指标。"
+            if daily_trend
+            else "按实验日累计：第 N 天展示截至第 N 天已进入实验用户的对照组/实验组指标。"
+        )
+        gray_note = (
+            f"虚线前为灰度期（前 {gray_days} 天）：业务指标不做组间对比，两组基线一致；"
+            if gray_days > 0
+            else ""
+        )
+        st.caption(
+            trend_scope
+            + ("含 CSV 日期列。" if has_date_col else "无日期列时按用户 ID 顺序模拟进组日。")
+            + volume_note
+            + user_count_note
+            + gray_note
+            + (" 虚线后为 A/B 实验阶段。" if gray_days > 0 else "")
+        )
+    else:
+        st.caption(
+            "数据缺少 version 分组列，暂按进组 cohort 单日聚合展示（非对照/实验对比）。"
+            + ("含 CSV 日期列。" if has_date_col else "无日期列时按用户 ID 顺序模拟按日累计进组。")
+        )
+
+    configure_matplotlib_cjk()
     fig, ax = plt.subplots(figsize=(9, 3.6))
-    if gray_days < len(trend_df):
+    max_day = int(trend_df["day"].max())
+    if gray_days > 0 and gray_days < max_day:
         ax.axvspan(
             gray_days + 0.5,
-            trend_df["day"].max() + 0.5,
+            max_day + 0.5,
             color="#EFF8FF",
             alpha=0.7,
             zorder=0,
         )
         ax.axvline(gray_days + 0.5, color="#1570EF", linestyle="--", linewidth=1.2, alpha=0.75)
 
-    ax.plot(
-        trend_df["day"],
-        trend_df["value"],
-        color="#1570EF",
-        linewidth=2.2,
-        marker="o",
-        markersize=4,
-        label=north,
-        zorder=2,
-    )
+    if is_ab_trend:
+        palette = {"对照组": "#667085", "实验组": "#1570EF"}
+        for group in ("对照组", "实验组"):
+            sub = trend_df[trend_df["group"] == group].sort_values("day")
+            if sub.empty:
+                continue
+            ax.plot(
+                sub["day"],
+                sub["value"],
+                color=palette[group],
+                linewidth=2.2,
+                marker="o",
+                markersize=4,
+                label=group,
+                zorder=2,
+            )
+    else:
+        sub = trend_df.sort_values("day")
+        ax.plot(
+            sub["day"],
+            sub["value"],
+            color="#1570EF",
+            linewidth=2.2,
+            marker="o",
+            markersize=4,
+            label=north,
+            zorder=2,
+        )
+
     ax.set_xlabel("实验天数")
-    ylabel = f"{north} ({unit})" if unit else north
+    if daily_trend:
+        ylabel = f"当日{north}"
+    elif unit.strip():
+        ylabel = f"{north} ({unit.strip()})"
+    else:
+        ylabel = north
     ax.set_ylabel(ylabel)
     ax.set_title(f"北极星指标 · {north}", fontsize=11, pad=8)
     ax.grid(True, axis="y", alpha=0.3)
     ax.legend(loc="upper left", fontsize=9)
-    if gray_days < len(trend_df):
+    if gray_days > 0 and gray_days < max_day:
         ax.text(
             gray_days + 0.6,
             trend_df["value"].max(),
@@ -244,13 +396,33 @@ def render_north_star_trend_section() -> bool:
     st.pyplot(fig)
     plt.close(fig)
 
-    latest = float(trend_df["value"].iloc[-1])
-    first = float(trend_df["value"].iloc[0])
-    delta = latest - first
-    c1, c2, c3 = st.columns(3)
-    c1.metric("期初", f"{first:.2f}{unit}")
-    c2.metric("期末", f"{latest:.2f}{unit}")
-    c3.metric("整体变化", f"{delta:+.2f}{unit}")
+    if is_ab_trend:
+        last_day = int(trend_df["day"].max())
+        end = trend_df[trend_df["day"] == last_day]
+        control_end = float(end.loc[end["group"] == "对照组", "value"].iloc[0]) if (end["group"] == "对照组").any() else float("nan")
+        treatment_end = float(end.loc[end["group"] == "实验组", "value"].iloc[0]) if (end["group"] == "实验组").any() else float("nan")
+        delta = treatment_end - control_end
+        c1, c2, c3 = st.columns(3)
+        kind = _north_star_kind(north)
+        period_label = "当日" if daily_trend else "累计"
+        c1.metric(f"对照组（{period_label}）", _format_north_star_value(control_end, kind=kind))
+        c2.metric(f"实验组（{period_label}）", _format_north_star_value(treatment_end, kind=kind))
+        sign = "+" if delta >= 0 else "-"
+        if kind == "user_count":
+            c3.metric("组间差值", f"{sign}{int(round(abs(delta))):,} 人")
+        elif kind == "volume":
+            c3.metric("组间差值", f"{delta:+,.2f}")
+        else:
+            c3.metric("组间差值", f"{delta:+.2f}{unit}")
+    else:
+        sub = trend_df.sort_values("day")
+        latest = float(sub["value"].iloc[-1])
+        first = float(sub["value"].iloc[0])
+        delta = latest - first
+        c1, c2, c3 = st.columns(3)
+        c1.metric("期初", f"{first:.2f}{unit}")
+        c2.metric("期末", f"{latest:.2f}{unit}")
+        c3.metric("整体变化", f"{delta:+.2f}{unit}")
     return True
 
 
@@ -274,6 +446,18 @@ def analysis_result_to_dict(result: Any) -> Dict[str, Any]:
         "alpha": result.alpha,
         "significant": result.significant,
         "conclusion": result.conclusion,
+        "inference_type": getattr(result, "inference_type", ""),
+        "inference_type_label": getattr(result, "inference_type_label", ""),
+        "test_method": getattr(result, "test_method", ""),
+        "test_method_label": getattr(result, "test_method_label", ""),
+        "recommended_method": getattr(result, "recommended_method", ""),
+        "recommended_method_label": getattr(result, "recommended_method_label", ""),
+        "detection_summary": getattr(result, "detection_summary", ""),
+        "test_statistic": getattr(result, "test_statistic", None),
+        "test_statistic_label": getattr(result, "test_statistic_label", ""),
+        "std_error": getattr(result, "std_error", None),
+        "effect_size": getattr(result, "effect_size", None),
+        "effect_size_label": getattr(result, "effect_size_label", ""),
     }
 
 
@@ -355,11 +539,42 @@ def recommend_final_decision(
     guard_fail = _guardrail_has_icon(guardrail_rows, "❌")
     guard_warn = _guardrail_has_icon(guardrail_rows, "⚠️")
 
+    secondary_neg = [
+        a for a in (st.session_state.get("ab_core_metrics_analyses") or [])
+        if not a.get("is_decision_metric")
+        and a.get("significant")
+        and float(a.get("abs_diff", 0)) < 0
+    ]
+    secondary_neg_note = ""
+    if secondary_neg:
+        names = "、".join(str(a.get("metric_name", "—")) for a in secondary_neg)
+        secondary_neg_note = f" 另有核心指标 **{names}** 显著负向，"
+
     if guard_fail or (sig and not positive) or ci_negative:
         reason = f"护栏指标超限或核心指标显著负向（{ci_text}），建议停止并回滚。"
         return "stop", reason
 
     if sig and positive and ci_positive and not guard_fail and not guard_warn:
+        mde_readout = _design_mde_readout(analysis)
+        if mde_readout and not mde_readout.get("meets_mde"):
+            reason = (
+                f"决策指标统计显著（{ci_text}），但观测效应 {mde_readout['observed_label']} "
+                f"低于设计 MDE {mde_readout['mde_label']}，建议继续观察。"
+            )
+            return "observe", reason
+        ns_readout = _north_star_alignment_readout(analysis)
+        if ns_readout and not ns_readout.get("missing") and not ns_readout.get("aligned"):
+            reason = (
+                f"决策指标显著正向（{ci_text}），但北极星 **{ns_readout['north_star']}** "
+                f"与决策方向不一致，建议继续观察。"
+            )
+            return "observe", reason
+        if secondary_neg:
+            reason = (
+                f"决策指标显著正向（{ci_text}），但{secondary_neg_note}"
+                "建议继续观察或评估业务影响后再全量。"
+            )
+            return "observe", reason
         reason = f"p = {p:.4f} < {alpha}，{ci_text} 不含 0，护栏指标正常，建议推向全量。"
         return "full_rollout", reason
 
@@ -467,40 +682,479 @@ def _inject_final_decision_css() -> None:
     )
 
 
-def render_ab_results_summary(analysis: Dict[str, Any]) -> None:
-    st.markdown("##### A/B 检验摘要")
-    is_prop = analysis.get("metric_type") == "比例类"
+def _core_metric_row_cells(item: Dict[str, Any]) -> Dict[str, str]:
+    is_prop = item.get("metric_type") == "比例类"
     unit = "%" if is_prop else ""
     diff_unit = " pp" if is_prop else ""
+    alpha = float(item.get("alpha", 0.05))
+    ci_pct = int((1 - alpha) * 100)
+    ci_low = float(item.get("ci_low", 0.0))
+    ci_high = float(item.get("ci_high", 0.0))
+    name = str(item.get("metric_name", "—"))
+    if item.get("is_decision_metric"):
+        name_cell = (
+            f'<span style="color:#175CD3;font-weight:600;">{name}</span> '
+            f'<span style="background:#EFF8FF;color:#175CD3;padding:1px 6px;'
+            f'border-radius:4px;font-size:0.75rem;margin-left:4px;">决策指标</span>'
+        )
+    else:
+        name_cell = name
+    method = str(item.get("test_method_label") or "—")
+    if (
+        method != "—"
+        and item.get("test_method")
+        and item.get("test_method") == item.get("recommended_method")
+    ):
+        method = f"{method}（推荐）"
+    return {
+        "指标": name_cell,
+        "对照组": f"{item.get('control_value', 0):.2f}{unit}",
+        "实验组": f"{item.get('treatment_value', 0):.2f}{unit}",
+        "p 值": f"{item.get('p_value', 0):.4f}",
+        "绝对差异": f"{item.get('abs_diff', 0):+.2f}{diff_unit}",
+        f"{ci_pct}% 置信区间": format_diff_ci_range(ci_low, ci_high, is_prop=is_prop),
+        "检验方法": method,
+        "显著": "是" if item.get("significant") else "否",
+        "_is_decision": bool(item.get("is_decision_metric")),
+    }
+
+
+def _render_core_metrics_summary_table(analyses: List[Dict[str, Any]]) -> None:
+    sorted_items = sorted(
+        analyses,
+        key=lambda x: (0 if x.get("is_decision_metric") else 1, str(x.get("metric_name", ""))),
+    )
+    rows = [_core_metric_row_cells(item) for item in sorted_items]
+    if not rows:
+        return
+
+    ci_col = [k for k in rows[0].keys() if "置信区间" in k][0]
+    headers = ["指标", "对照组", "实验组", "p 值", "绝对差异", ci_col, "检验方法", "显著"]
+
+    thead = "".join(f"<th style='padding:8px 10px;border-bottom:1px solid #EAECF0;'>{h}</th>" for h in headers)
+    body_rows = []
+    for cells in rows:
+        is_decision = cells.pop("_is_decision", False)
+        row_style = ' style="background:#EFF8FF;"' if is_decision else ""
+        tds = "".join(
+            f"<td style='padding:8px 10px;border-bottom:1px solid #EAECF0;'>{cells[h]}</td>"
+            for h in headers
+        )
+        body_rows.append(f"<tr{row_style}>{tds}</tr>")
+
+    st.markdown(
+        f"""
+        <table style="width:100%;border-collapse:collapse;font-size:0.9rem;margin:0.5rem 0;">
+        <thead><tr style="background:#F9FAFB;text-align:left;">{thead}</tr></thead>
+        <tbody>{"".join(body_rows)}</tbody>
+        </table>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _design_mde_readout(analysis: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """对比决策指标观测效应与实验设计 MDE（来自 core_metric）。"""
+    core = st.session_state.get("core_metric") or {}
+    if not core.get("name") or core.get("name") != analysis.get("metric_name"):
+        core = core or {}
+    is_prop = analysis.get("metric_type") == "比例类"
+    observed = float(analysis.get("abs_diff", 0.0))
+    if is_prop:
+        mde = float(core.get("mde_pp") or 0.0)
+        if mde <= 0:
+            return None
+        unit = "pp"
+        mde_label = f"±{mde:.2f} pp"
+        observed_label = f"{observed:+.2f} pp"
+        meets = abs(observed) >= mde
+    else:
+        mde = float(core.get("mde_abs") or 0.0)
+        if mde <= 0:
+            return None
+        unit = ""
+        mde_label = f"±{mde:.2f}"
+        observed_label = f"{observed:+.2f}"
+        meets = abs(observed) >= mde
+
+    sig = bool(analysis.get("significant"))
+    if meets and sig and observed > 0:
+        status, level = "达到设计 MDE 且统计显著", "success"
+    elif meets and observed > 0:
+        status, level = "效应量达到设计 MDE，但尚未统计显著", "info"
+    elif sig and observed > 0:
+        status, level = "统计显著，但效应量低于设计 MDE", "warning"
+    elif sig and observed <= 0:
+        status, level = "统计显著但方向为负", "error"
+    else:
+        status, level = "未达设计 MDE，证据不足", "info"
+
+    return {
+        "mde_label": mde_label,
+        "observed_label": observed_label,
+        "meets_mde": meets,
+        "status": status,
+        "level": level,
+        "metric_name": analysis.get("metric_name", "—"),
+    }
+
+
+def _metric_df_through_current_day() -> pd.DataFrame:
+    """与决策检验相同口径：截至当前实验天的累计进组样本。"""
+    metric_df = st.session_state.get("ab_metric_data")
+    if metric_df is None or getattr(metric_df, "empty", True):
+        return pd.DataFrame()
+    sample = st.session_state.get("sample_result") or {}
+    target_days, _ = planned_experiment_days(sample)
+    current = int(st.session_state.get("ab_experiment_current_day") or 0)
+    if current <= 0 and st.session_state.get("ab_experiment_status") == "completed":
+        current = target_days
+    if current <= 0:
+        return pd.DataFrame()
+    work = metric_df.copy()
+    if "experiment_day" not in work.columns:
+        work = work.assign(
+            experiment_day=assign_experiment_days_cumulative(work, target_days)
+        )
+    return work[work["experiment_day"] <= current].copy()
+
+
+def _north_star_alignment_readout(analysis: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """对比决策指标与北极星（全实验累计样本、与决策同期）变化方向是否一致。"""
+    north = _north_star_name()
+    if not north:
+        return None
+
+    work = _metric_df_through_current_day()
+    if work.empty or "north_star_value" not in work.columns:
+        return {"north_star": north, "missing": True}
+
+    if "version" not in work.columns:
+        return {"north_star": north, "missing": True}
+
+    work = work.dropna(subset=["north_star_value"]).copy()
+    work["_group"] = work["version"].map(_normalize_metric_group)
+    work = work[work["_group"].isin(["对照组", "实验组"])]
+    if work.empty:
+        return {"north_star": north, "missing": True}
+
+    kind = _north_star_kind(north)
+    c_vals = work.loc[work["_group"] == "对照组", "north_star_value"]
+    t_vals = work.loc[work["_group"] == "实验组", "north_star_value"]
+    if c_vals.empty or t_vals.empty:
+        return {"north_star": north, "missing": True}
+
+    control_v = _aggregate_north_star(c_vals, kind=kind)
+    treatment_v = _aggregate_north_star(t_vals, kind=kind)
+    ns_delta = treatment_v - control_v
+    decision_delta = float(analysis.get("abs_diff", 0.0))
+
+    if kind == "rate":
+        delta_label = f"{ns_delta:+.2f} pp"
+        c_label = _format_north_star_value(control_v, kind=kind)
+        t_label = _format_north_star_value(treatment_v, kind=kind)
+    elif kind == "user_count":
+        delta_label = f"{int(round(ns_delta)):+,} 人"
+        c_label = _format_north_star_value(control_v, kind=kind)
+        t_label = _format_north_star_value(treatment_v, kind=kind)
+    elif kind == "volume":
+        delta_label = f"{ns_delta:+,.2f}"
+        c_label = _format_north_star_value(control_v, kind=kind)
+        t_label = _format_north_star_value(treatment_v, kind=kind)
+    else:
+        delta_label = f"{ns_delta:+.2f}"
+        c_label = f"{control_v:.2f}"
+        t_label = f"{treatment_v:.2f}"
+
+    if ns_delta == 0 and decision_delta == 0:
+        aligned = True
+        status = "组间差均为 0"
+        level = "info"
+    elif ns_delta == 0 or decision_delta == 0:
+        aligned = False
+        status = "一方无组间差，方向无法对齐"
+        level = "warning"
+    else:
+        aligned = (ns_delta > 0) == (decision_delta > 0)
+        if aligned:
+            status = "与决策指标同向（全样本组间差方向一致）"
+            level = "success"
+        else:
+            status = "与决策指标反向，需评估业务整体影响"
+            level = "warning"
+
+    current = int(st.session_state.get("ab_experiment_current_day") or 0)
+    n_rows = len(work)
+    period = f"截至第 {current} 天累计样本（n={n_rows:,}，与决策指标同期）"
+    return {
+        "north_star": north,
+        "missing": False,
+        "period": period,
+        "control_label": c_label,
+        "treatment_label": t_label,
+        "delta_label": delta_label,
+        "aligned": aligned,
+        "status": status,
+        "level": level,
+    }
+
+
+def _render_mde_and_north_star_readout(analysis: Dict[str, Any]) -> None:
+    mde = _design_mde_readout(analysis)
+    ns = _north_star_alignment_readout(analysis)
+    if not mde and (not ns or ns.get("missing")):
+        return
+
+    st.markdown("##### 效应 vs 设计 · 北极星同向")
+    c1, c2 = st.columns(2)
+
+    with c1:
+        st.markdown("**决策指标 vs 设计 MDE**")
+        if mde:
+            st.markdown(
+                f"- 设计 MDE：**{mde['mde_label']}**（样本量计算时设定）  \n"
+                f"- 观测效应：**{mde['observed_label']}**  \n"
+                f"- 判定：**{mde['status']}**"
+            )
+            if mde["level"] == "success":
+                st.success(mde["status"])
+            elif mde["level"] == "warning":
+                st.warning(mde["status"])
+            elif mde["level"] == "error":
+                st.error(mde["status"])
+            else:
+                st.info(mde["status"])
+        else:
+            st.caption("未找到决策指标 MDE 参数，请在「样本量计算器」保存决策指标参数。")
+
+    with c2:
+        st.markdown("**北极星同向检查**")
+        if not ns:
+            st.caption("未配置北极星指标。")
+        elif ns.get("missing"):
+            st.caption(f"暂无 **{ns['north_star']}** 趋势数据，请确保实验数据含北极星列。")
+        else:
+            st.markdown(
+                f"- 北极星：**{ns['north_star']}**（{ns['period']}）  \n"
+                f"- 对照组 {ns['control_label']} · 实验组 {ns['treatment_label']}  \n"
+                f"- 组间差：**{ns['delta_label']}**  \n"
+                f"- 判定：**{ns['status']}**"
+            )
+            if ns["level"] == "success":
+                st.success(ns["status"])
+            elif ns["level"] == "warning":
+                st.warning(ns["status"])
+            else:
+                st.info(ns["status"])
+
+    st.caption(
+        "线上实验 readout 惯例：除 p 值外，需确认 **观测效应是否达到事前 MDE**；"
+        "北极星同向检查使用 **与决策指标相同的累计样本**（非趋势图单日），避免日度波动误判。"
+    )
+
+
+def _secondary_core_metrics_notes(analyses: List[Dict[str, Any]]) -> List[str]:
+    """根据非决策核心指标检验结果生成解读说明。"""
+    notes: List[str] = []
+    alpha = 0.05
+    for item in analyses:
+        if item.get("is_decision_metric"):
+            continue
+        name = str(item.get("metric_name", "—"))
+        sig = bool(item.get("significant"))
+        diff = float(item.get("abs_diff", 0.0))
+        p = float(item.get("p_value", 1.0))
+        if not sig:
+            notes.append(
+                f"**{name}** 不显著（p = {p:.4f}）：暂无证据表明实验组与对照组不同，"
+                "通常**不单独作为否决理由**；以决策指标与护栏为准。"
+            )
+        elif diff < 0:
+            notes.append(
+                f"**{name}** 显著负向（p = {p:.4f}，实验组低于对照组）："
+                "需结合业务判断是否与决策指标冲突，必要时**继续观察**或评估是否停止。"
+            )
+        else:
+            notes.append(
+                f"**{name}** 显著正向（p = {p:.4f}）：与决策方向一致，可作为辅助支持证据。"
+            )
+    return notes
+
+
+def _format_test_number(
+    value: Any, *, fmt: str = ".4f", signed: bool = False
+) -> str:
+    if value is None:
+        return "—"
+    num = float(value)
+    if signed:
+        return format(num, fmt if fmt.startswith("+") else f"+{fmt}")
+    return format(num, fmt)
+
+
+def _render_test_flow_card_body(analysis: Dict[str, Any]) -> None:
+    is_prop = analysis.get("metric_type") == "比例类"
+    is_decision = bool(analysis.get("is_decision_metric"))
+    name = str(analysis.get("metric_name", "—"))
+    if is_decision:
+        st.markdown(
+            f'**{name}** '
+            f'<span style="background:#EFF8FF;color:#175CD3;padding:1px 6px;'
+            f'border-radius:4px;font-size:0.75rem;margin-left:4px;">决策指标</span>',
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(f"**{name}**")
+
+    method = str(analysis.get("test_method_label") or "—")
+    rec_tag = ""
+    if (
+        analysis.get("test_method")
+        and analysis.get("test_method") == analysis.get("recommended_method")
+    ):
+        rec_tag = "（推荐）"
+    st.caption(
+        f"推断类型：**{analysis.get('inference_type_label', '—')}** · "
+        f"检验方法：**{method}**{rec_tag} · 来源：**指标配置**"
+    )
+    if analysis.get("detection_summary"):
+        st.caption(analysis.get("detection_summary"))
+
+    stat_label = str(analysis.get("test_statistic_label") or "检验统计量")
+    effect_label = str(analysis.get("effect_size_label") or "效应量")
+    effect_fmt = "+.3f" if is_prop else "+.4f"
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric(stat_label, _format_test_number(analysis.get("test_statistic")))
+    c2.metric("p 值", _format_test_number(analysis.get("p_value")))
+    c3.metric(
+        effect_label,
+        _format_test_number(analysis.get("effect_size"), fmt=effect_fmt, signed=True),
+    )
+    sig = bool(analysis.get("significant"))
+    c4.metric("结论", "显著" if sig else "不显著")
+
+    if sig:
+        st.success(f"**解读：** {analysis.get('conclusion', '')}")
+    else:
+        st.info(f"**解读：** {analysis.get('conclusion', '')}")
+
     alpha = float(analysis.get("alpha", 0.05))
     ci_pct = int((1 - alpha) * 100)
-    ci_low = float(analysis.get("ci_low", 0.0))
-    ci_high = float(analysis.get("ci_high", 0.0))
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("对照组", f"{analysis.get('control_value', 0):.2f}{unit}")
-    c2.metric("实验组", f"{analysis.get('treatment_value', 0):.2f}{unit}")
-    c3.metric("p 值", f"{analysis.get('p_value', 0):.4f}")
-    c4.metric("绝对差异", f"{analysis.get('abs_diff', 0):+.2f}{diff_unit}")
-    ci_col, _ = st.columns([2, 3])
-    ci_col.metric(
-        f"{ci_pct}% 置信区间（差值）",
-        format_diff_ci_range(ci_low, ci_high, is_prop=is_prop),
-    )
-
-    control_ci = _group_ci_from_analysis(analysis)
-    if control_ci is not None:
-        c_lo, c_hi, t_lo, t_hi = control_ci
-        st.caption(
-            f"对照组 {ci_pct}% CI：{c_lo:.2f}{unit} ~ {c_hi:.2f}{unit} · "
-            f"实验组 {ci_pct}% CI：{t_lo:.2f}{unit} ~ {t_hi:.2f}{unit}"
+    unit = "%" if is_prop else ""
+    diff_unit = " pp" if is_prop else ""
+    with st.expander("检验细节", expanded=False):
+        detail_rows = [
+            ("对照组样本量", f"{int(analysis.get('n_control', 0)):,}"),
+            ("实验组样本量", f"{int(analysis.get('n_treatment', 0)):,}"),
+            ("对照组观测值", f"{float(analysis.get('control_value', 0)):.2f}{unit}"),
+            ("实验组观测值", f"{float(analysis.get('treatment_value', 0)):.2f}{unit}"),
+            ("绝对差异", f"{float(analysis.get('abs_diff', 0)):+.2f}{diff_unit}"),
+            ("相对差异", f"{float(analysis.get('rel_diff_pct', 0)):+.2f}%"),
+            ("标准误", _format_test_number(analysis.get("std_error"), fmt=".6f")),
+            (
+                f"{ci_pct}% 置信区间（差值）",
+                format_diff_ci_range(
+                    float(analysis.get("ci_low", 0)),
+                    float(analysis.get("ci_high", 0)),
+                    is_prop=is_prop,
+                ),
+            ),
+            ("显著性水平 α", f"{alpha:.2f}"),
+        ]
+        st.table(
+            pd.DataFrame(detail_rows, columns=["项目", "数值"]).set_index("项目")
         )
 
-    sig_text = "显著" if analysis.get("significant") else "不显著"
+
+def render_statistical_test_flow_section(analyses: List[Dict[str, Any]]) -> None:
+    if not analyses:
+        return
+
+    st.markdown("##### 统计检验流程")
     st.caption(
-        f"决策指标 **{analysis.get('metric_name', '—')}** · "
-        f"结论：**{sig_text}** · {analysis.get('conclusion', '')}"
+        "检验方法自 **指标配置** 同步；下方展示各核心指标的统计量、效应量与结论。"
     )
+
+    ordered = sorted(
+        analyses,
+        key=lambda x: (0 if x.get("is_decision_metric") else 1, str(x.get("metric_name", ""))),
+    )
+
+    for item in ordered:
+        with st.container(border=True):
+            _render_test_flow_card_body(item)
+
+    render_inference_method_map_help()
+
+
+def render_statistical_analysis_sections(analysis: Dict[str, Any]) -> None:
+    """统计检验步骤：检验流程卡片（摘要表在报告导出页）。"""
+    analyses = st.session_state.get("ab_core_metrics_analyses") or [analysis]
+    if not any(a.get("is_decision_metric") for a in analyses):
+        analyses = [{**analysis, "is_decision_metric": True}]
+
+    render_statistical_test_flow_section(analyses)
+
+
+def render_statistical_analysis_page() -> bool:
+    """统计检验独立步骤入口。"""
+    analysis = st.session_state.get("ab_analysis_result")
+    if not analysis:
+        st.info(
+            "请先在 **开启 A/B 实验** 中完成实验、推进累计样本并完成分析，"
+            "再在本页查看统计检验流程。"
+        )
+        return False
+
+    st.caption(
+        "本页展示各核心指标的统计检验流程与细节；"
+        " **A/B 检验摘要表** 见 **报告导出**。"
+    )
+    render_statistical_analysis_sections(analysis)
+    return True
+
+
+def render_report_business_summary(analysis: Dict[str, Any]) -> None:
+    """报告导出：A/B 检验摘要表 + 业务结论读数。"""
+    analyses = st.session_state.get("ab_core_metrics_analyses") or [analysis]
+    if not any(a.get("is_decision_metric") for a in analyses):
+        analyses = [{**analysis, "is_decision_metric": True}]
+    decision = next((a for a in analyses if a.get("is_decision_metric")), analysis)
+    secondary = [a for a in analyses if not a.get("is_decision_metric")]
+
+    st.markdown("##### A/B 检验摘要")
+    st.caption(
+        "下表汇总全部核心指标；**蓝色行**为决策指标（样本量计算与最终拍板依据）。"
+        " 统计检验方法在 **指标配置** 中设定；详细检验流程见 **统计检验** 步骤。"
+    )
+    _render_core_metrics_summary_table(analyses)
+
+    sig_text = "显著" if decision.get("significant") else "不显著"
+    st.caption(
+        f"决策指标 **{decision.get('metric_name', '—')}** 结论：**{sig_text}** · "
+        f"{decision.get('conclusion', '')}"
+    )
+
+    _render_mde_and_north_star_readout(decision)
+
+    if secondary:
+        notes = _secondary_core_metrics_notes(analyses)
+        if notes:
+            with st.expander("其余核心指标怎么解读？", expanded=any(
+                a.get("significant") and float(a.get("abs_diff", 0)) < 0
+                for a in secondary
+            )):
+                for note in notes:
+                    st.markdown(f"- {note}")
+                st.caption(
+                    "行业惯例：样本量与正式结论以 **1 个决策指标** 为主，避免多指标同时做主检验带来的假阳性；"
+                    "其余核心指标用于交叉验证，不显著一般可接受，显著负向需额外评估。"
+                )
+
+
+def render_ab_results_summary(analysis: Dict[str, Any]) -> None:
+    """兼容旧调用：等同统计检验步骤内容。"""
+    render_statistical_analysis_sections(analysis)
 
 
 @st.dialog("确认最终决策")
@@ -570,15 +1224,53 @@ def render_final_decision_section(
         _confirm_final_decision_dialog(choice)
 
 
+def render_experiment_basic_info_section() -> None:
+    """报告：实验基本信息与改动类型。"""
+    exp_design = st.session_state.get("exp_design_final") or "标准 AB 实验"
+    labels = st.session_state.get("experiment_basic_variant_labels") or []
+    configs = st.session_state.get("experiment_basic_treatment_configs") or []
+    indexed = {int(c.get("variant_index", -1)): c for c in configs}
+
+    st.markdown("##### 实验基本信息")
+    st.caption(f"实验类型：**{exp_design}**")
+    if labels:
+        st.caption(f"版本：**{' / '.join(labels)}**")
+    if labels and configs:
+        for i, label in enumerate(labels):
+            if i == 0:
+                st.caption(f"· **{label}**（对照组）：无改动")
+                continue
+            item = indexed.get(i, {})
+            ct = item.get("change_type", "—")
+            cq = item.get("code_quality", "—")
+            definition, example = change_type_detail_lines(str(ct))
+            st.caption(
+                f"· **{label}**：改动类型 **{ct}** · 代码质量 {cq}/100"
+            )
+            if definition:
+                st.caption(f"  └ {definition} 案例：{example}")
+    else:
+        st.caption("改动类型未配置，请先在 **实验基础配置** 中填写。")
+
+    with st.expander("改动类型说明文档", expanded=False):
+        st.dataframe(
+            pd.DataFrame(change_type_reference_rows()),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+
 def render_experiment_report_sections() -> bool:
     """渲染报告中的 A/B 结果与最终决策，返回是否有内容。"""
     analysis = st.session_state.get("ab_analysis_result")
     if not analysis:
         return False
 
+    render_experiment_basic_info_section()
+    st.markdown("---")
     render_north_star_trend_section()
     st.markdown("---")
-    render_ab_results_summary(analysis)
+    render_report_business_summary(analysis)
 
     guard_rows = st.session_state.get("ab_guardrail_display_rows") or []
     if guard_rows:

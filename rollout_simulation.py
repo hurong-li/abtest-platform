@@ -19,6 +19,64 @@ CHANGE_TYPES: List[str] = [
     "机器学习模型更新",
 ]
 
+CHANGE_TYPE_DOCS: Dict[str, Dict[str, str]] = {
+    "前端逻辑变更（JS）": {
+        "definition": "修改浏览器端执行的 JavaScript，不涉及后端 API；影响交互、上报或动态渲染。",
+        "example": "点击按钮后先校验表单再提交（原为直接提交）。",
+    },
+    "后端接口逻辑变更": {
+        "definition": "修改服务端 API 处理逻辑，可能影响业务规则、计算或返回结构。",
+        "example": "推荐接口从「基于热度」改为「基于协同过滤」。",
+    },
+    "数据库查询变更": {
+        "definition": "修改 SQL/NoSQL 查询，如关联表、索引或聚合方式。",
+        "example": "订单列表增加「最近 3 个月」过滤（原为全部）。",
+    },
+    "依赖服务升级": {
+        "definition": "升级第三方库、中间件或基础服务版本（Redis、MySQL、MQ 等）。",
+        "example": "RPC 框架从 Dubbo 2.7 升级到 3.0。",
+    },
+    "配置变更": {
+        "definition": "修改配置中心参数或实验开关，通常不涉及代码发版。",
+        "example": "「购物车最大商品数」从 20 改为 50。",
+    },
+    "基础设施变更": {
+        "definition": "修改服务器、网络、容器编排或存储等底层资源/架构。",
+        "example": "应用从虚拟机迁移到 K8s。",
+    },
+    "内容/文案变更": {
+        "definition": "修改静态文本、图片、视频等非代码资源，通常无需前后端发版。",
+        "example": "按钮文案从「立即购买」改为「马上抢购」。",
+    },
+    "机器学习模型更新": {
+        "definition": "替换在线推理模型或特征流程，涉及模型版本管理。",
+        "example": "点击率预测模型从 LR 升级到 DeepFM。",
+    },
+    "前端样式/UI调整": {
+        "definition": "修改 CSS、布局、字体、颜色等视觉表现，不改变交互逻辑。",
+        "example": "按钮颜色从蓝色改为红色。",
+    },
+}
+
+
+def change_type_detail_lines(change_type: str) -> Tuple[str, str]:
+    doc = CHANGE_TYPE_DOCS.get(change_type, {})
+    return doc.get("definition", "—"), doc.get("example", "—")
+
+
+def change_type_reference_rows() -> List[Dict[str, str]]:
+    rows: List[Dict[str, str]] = []
+    for name in CHANGE_TYPES:
+        definition, example = change_type_detail_lines(name)
+        rows.append(
+            {
+                "改动类型": name,
+                "定义": definition,
+                "典型 A/B 实验案例": example,
+            }
+        )
+    return rows
+
 # 基础风险系数 (http_5xx, p99, js, log_loss)，对照组使用全 0
 RISK_TABLE: Dict[str, Tuple[float, float, float, float]] = {
     "前端样式/UI调整": (0.05, 0.02, 0.15, 0.00),
@@ -56,6 +114,27 @@ CSV_REQUIRED_COLUMNS = [
     "js_error",
     "log_loss",
 ]
+
+CODE_QUALITY_SCORE_INTRO = (
+    "评估该实验组改动的实现质量（0=风险最高，100=最稳健）。"
+    "灰度模拟中会与「改动类型」共同决定 HTTP 5xx、P99 响应时间、"
+    "JS 异常率、日志丢失率等技术指标的波动幅度：分数越低，模拟的技术风险越高。"
+    "仅影响灰度阶段技术监控模拟，不改变 A/B 业务指标检验逻辑。"
+)
+CODE_QUALITY_SCORE_FORMULA = (
+    "计算：质量因子=(100-评分)/100，风险系数=改动类型基础风险×(1+质量因子)。"
+    "例：评分 80 → 质量因子 0.2 → 风险约为基础的 1.2 倍。"
+)
+CODE_QUALITY_SCORE_HELP = f"{CODE_QUALITY_SCORE_INTRO} {CODE_QUALITY_SCORE_FORMULA}"
+CODE_QUALITY_FORMULA_COLOR = "#175CD3"
+
+
+def code_quality_score_formula_html() -> str:
+    """计算说明 HTML（蓝色，用于页面展示；悬停 tooltip 不支持着色）。"""
+    return (
+        f'<p style="font-size:0.82rem;color:{CODE_QUALITY_FORMULA_COLOR};'
+        f'margin:0.15rem 0 0;line-height:1.5;">{CODE_QUALITY_SCORE_FORMULA}</p>'
+    )
 
 
 def quality_factor(code_quality: float) -> float:

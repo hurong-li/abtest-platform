@@ -6,6 +6,7 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
 
+from workflow_nav import go_to_workflow_step
 from metric_config import render_metrics_summary
 from ab_transition import apply_ab_transition, preserve_formal_split_result
 from rollout_evaluation import (
@@ -18,9 +19,11 @@ from rollout_evaluation import (
 )
 from rollout_simulation import (
     CHANGE_TYPES,
+    CODE_QUALITY_SCORE_INTRO,
     CSV_REQUIRED_COLUMNS,
     THRESHOLDS,
     aggregate_metrics,
+    code_quality_score_formula_html,
     evaluate_tech_thresholds,
     hourly_trend,
     metrics_to_eval_results,
@@ -426,7 +429,6 @@ def render_step_monitoring():
     st.markdown("### 技术监控配置（灰度专用）")
     st.info(
         "灰度期间**不检验**核心指标与护栏指标，仅监测平台预设技术指标。"
-        "业务指标在 A/B 测试启动后按样本量计算器中的设计进行检验。"
     )
 
     st.markdown("##### 阈值告警规则")
@@ -440,6 +442,8 @@ def render_step_monitoring():
     configs = st.session_state.get("experiment_basic_treatment_configs") or []
     if configs and labels:
         st.markdown("##### 实验组改动（来自实验基础配置）")
+        st.caption(CODE_QUALITY_SCORE_INTRO)
+        st.markdown(code_quality_score_formula_html(), unsafe_allow_html=True)
         indexed = {int(item.get("variant_index", -1)): item for item in configs}
         for i, label in enumerate(labels):
             if i == 0:
@@ -447,7 +451,7 @@ def render_step_monitoring():
             item = indexed.get(i, {})
             st.caption(
                 f"**{label}**：{item.get('change_type', '—')} · "
-                f"代码质量 {item.get('code_quality', '—')}"
+                f"代码质量 **{item.get('code_quality', '—')}/100**"
             )
     else:
         st.caption("请先在 **实验基础配置** 中为各实验组设置改动类型与代码质量。")
@@ -471,15 +475,6 @@ def render_step_monitoring():
         f"上传 CSV 需包含列：{', '.join(CSV_REQUIRED_COLUMNS)}。"
         "若已上传真实数据，运行时将优先使用真实数据。"
     )
-
-    st.markdown("##### 核心 / 护栏指标（A/B 阶段启用）")
-    core = st.session_state.get("core_metric", {})
-    guards = st.session_state.get("guardrail_metrics_list", [])
-    st.write(
-        f"决策指标：**{core.get('name', '—')}**（{core.get('type', '—')}）· "
-        f"护栏：**{', '.join(guards) if guards else '未配置'}**"
-    )
-    st.caption("以上指标将在您选择「灰度延续 A/B」或「全新 A/B」并开始实验后纳入检验。")
 
     c1, c2 = st.columns(2)
     with c1:
@@ -682,8 +677,7 @@ def _render_running_status(summary: Dict[str, Any]):
             "核心指标与护栏指标将在该页检验。"
         )
         if st.button("前往开启 A/B 实验 →", type="primary", key="goto_ab_sim"):
-            st.session_state.workflow_step = "sim"
-            st.rerun()
+            go_to_workflow_step("sim", group_id="validate")
         return
 
     if st.session_state.get("gray_validation_passed") and not st.session_state.get(
@@ -691,8 +685,7 @@ def _render_running_status(summary: Dict[str, Any]):
     ):
         st.info("灰度验证已通过，请前往 **开启 A/B 实验** 选择后续实验方式。")
         if st.button("前往开启 A/B 实验 →", type="primary", key="goto_ab_sim_from_launch"):
-            st.session_state.workflow_step = "sim"
-            st.rerun()
+            go_to_workflow_step("sim", group_id="validate")
         return
 
     tmpl = resolve_stage_template(stage["pct"], idx)
@@ -831,8 +824,7 @@ def _render_running_status(summary: Dict[str, Any]):
                 "hours": int(elapsed),
             }
             st.session_state.experiment_launch_config = cfg
-            st.session_state.workflow_step = "sim"
-            st.rerun()
+            go_to_workflow_step("sim", group_id="validate")
     elif not eval_out["tech_pass"]:
         st.error("存在技术严重告警，请先修复后再继续灰度或回滚。")
 
