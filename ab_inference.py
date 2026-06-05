@@ -220,6 +220,9 @@ def detect_inference_type(
     dst = _distribution_stats(vals)
     unique = np.unique(vals)
 
+    if len(vals) == 0:
+        return "continuous_normal", dst
+
     if core_type_hint == "比例类" or (
         len(unique) <= 2 and set(np.round(unique, 6)).issubset({0.0, 1.0})
     ):
@@ -272,6 +275,7 @@ def _bootstrap_diff_ci(
         bt = rng.choice(t, size=len(t), replace=True)
         diffs[i] = float(bt.mean() - bc.mean())
     p_value = float(2 * min(np.mean(diffs <= 0), np.mean(diffs >= 0)))
+    p_value = max(p_value, 1.0 / n_boot)
     lo, hi = np.percentile(diffs, [100 * alpha / 2, 100 * (1 - alpha / 2)])
     return p_value, float(lo), float(hi)
 
@@ -296,10 +300,14 @@ def _permutation_test(c: np.ndarray, t: np.ndarray, alpha: float, *, n_perm: int
 
 def _group_mean_ci(values: np.ndarray, alpha: float) -> Tuple[float, float, float]:
     m = float(np.mean(values))
-    s = float(np.std(values, ddof=1)) if len(values) > 1 else 0.0
-    z = stats.norm.ppf(1 - alpha / 2)
-    se = s / np.sqrt(max(len(values), 1))
-    return m, m - z * se, m + z * se
+    n = len(values)
+    s = float(np.std(values, ddof=1)) if n > 1 else 0.0
+    se = s / np.sqrt(max(n, 1))
+    if n > 1:
+        t_crit = stats.t.ppf(1 - alpha / 2, n - 1)
+    else:
+        t_crit = stats.norm.ppf(1 - alpha / 2)
+    return m, m - t_crit * se, m + t_crit * se
 
 
 def _proportion_z_test(c: np.ndarray, t: np.ndarray, alpha: float) -> Tuple[float, float, float, float, float]:
@@ -307,8 +315,13 @@ def _proportion_z_test(c: np.ndarray, t: np.ndarray, alpha: float) -> Tuple[floa
     p_t = float(t.mean())
     diff = p_t - p_c
     se = np.sqrt(p_c * (1 - p_c) / max(len(c), 1) + p_t * (1 - p_t) / max(len(t), 1))
-    z = diff / se if se > 0 else 0.0
-    p_value = float(2 * stats.norm.sf(abs(z)))
+    if se > 1e-12:
+        z = diff / se
+    elif abs(diff) > 0:
+        z = float("inf") if diff > 0 else float("-inf")
+    else:
+        z = 0.0
+    p_value = float(2 * stats.norm.sf(abs(z))) if abs(z) < float("inf") else 0.0
     z_crit = stats.norm.ppf(1 - alpha / 2)
     return p_value, p_c, p_t, diff - z_crit * se, diff + z_crit * se
 
@@ -362,6 +375,8 @@ def _negative_binomial_test(c: np.ndarray, t: np.ndarray, alpha: float) -> Tuple
         model = sm.GLM(y, X, family=sm.families.NegativeBinomial())
         fit = model.fit()
         p_value = float(fit.pvalues[1])
+        if not np.isfinite(p_value):
+            raise ValueError("GLM p_value is NaN/inf; falling back to bootstrap")
         m_c, m_t = float(c.mean()), float(t.mean())
         diff = m_t - m_c
         se = float(fit.bse[1]) if len(fit.bse) > 1 else 0.0
@@ -444,10 +459,20 @@ def run_inference_test(
     elif test_method == "bootstrap_ratio":
         p_value, val_c, val_t, ci_lo, ci_hi = _bootstrap_ratio(c, t, alpha)
     elif test_method == "brunner_munzel":
-        res = stats.brunnermunzel(c, t, alternative="two-sided")
-        p_value = float(res.pvalue)
+        brunner_failed = False
+        try:
+            res = stats.brunnermunzel(c, t, alternative="two-sided")
+            p_value = float(res.pvalue)
+            if not np.isfinite(p_value):
+                raise ValueError("brunnermunzel returned NaN p_value")
+        except Exception:
+            brunner_failed = True
+            p_value, ci_lo, ci_hi = _bootstrap_diff_ci(c, t, alpha)
         val_c, val_t = float(c.mean()), float(t.mean())
-        _, ci_lo, ci_hi = _bootstrap_diff_ci(c, t, alpha)
+        if brunner_failed:
+            pass  # ci_lo/ci_hi already set above
+        else:
+            _, ci_lo, ci_hi = _bootstrap_diff_ci(c, t, alpha)
     elif test_method == "wilcoxon":
         res = stats.ranksums(c, t)
         p_value = float(res.pvalue)
@@ -523,3 +548,93 @@ def auto_inference_and_test(
         metric_name=metric_name,
         core_type_hint=core_type_hint,
     )
+
+
+def check_robustness(
+    c: np.ndarray,
+    t: np.ndarray,
+    primary_result,  # InferenceResult
+    alpha: float = 0.05,
+) -> Tuple[str, str]:
+    """Bootstrap 稳健性检查：对比参数检验与 Bootstrap 的结论是否一致。
+
+    Returns:
+        (icon, message): 图标和描述文字的元组
+    """
+    boot_p, boot_lo, boot_hi = _bootstrap_diff_ci(c, t, alpha, n_boot=4000, seed=42)
+
+    primary_sig = bool(primary_result.p_value < alpha)
+    boot_sig = bool(boot_p < alpha)
+
+    primary_dir = (
+        "positive" if primary_result.ci_low > 0
+        else ("negative" if primary_result.ci_high < 0 else "neutral")
+    )
+    boot_dir = (
+        "positive" if boot_lo > 0
+        else ("negative" if boot_hi < 0 else "neutral")
+    )
+
+    if primary_sig == boot_sig and primary_dir == boot_dir:
+        return (
+            "通过",
+            f"Bootstrap 与参数检验一致（Bootstrap p={boot_p:.4f}，"
+            f"CI [{boot_lo:.4f}, {boot_hi:.4f}]）",
+        )
+    elif primary_sig and not boot_sig:
+        return (
+            "存疑",
+            f"参数检验显著但 Bootstrap 不显著（Bootstrap p={boot_p:.4f}），建议保守决策",
+        )
+    elif not primary_sig and boot_sig:
+        return (
+            "存疑",
+            f"Bootstrap 显著但参数检验不显著（Bootstrap p={boot_p:.4f}），建议检查数据分布",
+        )
+    else:
+        return (
+            "存疑",
+            f"两种方法效应方向相反（Bootstrap CI [{boot_lo:.4f}, {boot_hi:.4f}]），可能存在异常值",
+        )
+
+
+def cuped_adjust(
+    ctrl_y: np.ndarray,
+    treat_y: np.ndarray,
+    ctrl_pre: np.ndarray,
+    treat_pre: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, float]:
+    """CUPED 方差缩减：用实验前指标调整实验后指标。
+
+    Returns:
+        (adjusted_ctrl, adjusted_treat, variance_reduction_pct)
+    """
+    # 合并计算协方差 θ = Cov(Y, X_pre) / Var(X_pre)
+    all_y = np.concatenate([ctrl_y, treat_y])
+    all_pre = np.concatenate([ctrl_pre, treat_pre])
+    # 中心化
+    pre_mean = float(np.mean(all_pre))
+    pre_var = float(np.var(all_pre, ddof=1)) if len(all_pre) > 1 else 1.0
+    if pre_var < 1e-12:
+        return ctrl_y.copy(), treat_y.copy(), 0.0
+
+    cov = float(np.cov(all_y, all_pre, ddof=1)[0, 1]) if len(all_y) > 1 else 0.0
+    theta = cov / pre_var
+
+    ctrl_adj = ctrl_y.astype(float).copy() - theta * (ctrl_pre.astype(float) - pre_mean)
+    treat_adj = treat_y.astype(float).copy() - theta * (treat_pre.astype(float) - pre_mean)
+
+    # 方差缩减百分比
+    var_orig = float(np.var(all_y, ddof=1)) if len(all_y) > 1 else 1.0
+    all_adj = np.concatenate([ctrl_adj, treat_adj])
+    var_adj = float(np.var(all_adj, ddof=1)) if len(all_adj) > 1 else 1.0
+    reduction = max(0.0, min(100.0, (1.0 - var_adj / max(var_orig, 1e-12)) * 100.0))
+
+    return ctrl_adj, treat_adj, reduction
+
+
+def cuped_equivalent_sample(n: int, variance_reduction_pct: float) -> int:
+    """计算 CUPED 调整后的等效样本量。"""
+    if variance_reduction_pct <= 0:
+        return n
+    return int(round(n / (1.0 - variance_reduction_pct / 100.0)))

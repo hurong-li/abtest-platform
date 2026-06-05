@@ -304,9 +304,12 @@ def hash_bucket(key: str, algorithm: str = "MD5") -> int:
 
 def bucket_to_variant(bucket: int, ratios_percent: List[float]) -> int:
     """按累计流量比例将桶号映射到版本下标。"""
-    thresholds = np.cumsum(
-        [int(round(r / 100.0 * HASH_BUCKETS)) for r in ratios_percent]
-    )
+    counts = [int(round(r / 100.0 * HASH_BUCKETS)) for r in ratios_percent]
+    # 确保所有变体至少获得 1 个桶，避免比例为 0 的变体被静默丢弃
+    for i in range(len(counts)):
+        if counts[i] <= 0:
+            counts[i] = 1
+    thresholds = np.cumsum(counts)
     if thresholds[-1] < HASH_BUCKETS:
         thresholds[-1] = HASH_BUCKETS
     for i, upper in enumerate(thresholds):

@@ -599,28 +599,30 @@ def _render_type_select(
     type_key: str,
 ) -> str:
     session_key = f"mc_inf_type_{row_id}"
+    recommended = _recommended_inference_type(metric_name)
     if type_key not in type_keys:
-        type_key = _recommended_inference_type(metric_name)
+        type_key = recommended
         st.session_state[session_key] = type_key
 
-    picked = str(st.session_state.get(session_key, type_key))
-    label = _type_option_label(picked)
-    face_inner = _option_label_html(
-        label, recommended=_is_recommended_type(metric_name, picked)
-    )
+    current = str(st.session_state.get(session_key, type_key))
+    try:
+        idx = type_keys.index(current)
+    except ValueError:
+        idx = type_keys.index(recommended)
 
-    _render_inference_popover_select(
-        face_id=f"mc-type-face-{row_id}",
-        face_inner=face_inner,
+    def fmt(k: str) -> str:
+        label = _type_option_label(k)
+        return f"{label}  ✓推荐" if k == recommended else f"  {label}"
+
+    picked = st.selectbox(
+        "指标类型",
         options=type_keys,
-        session_key=session_key,
-        current=picked,
-        option_label=_type_option_label,
-        is_recommended=lambda key: _is_recommended_type(metric_name, key),
-        picker_prefix=f"mc_type_pick_{row_id}",
-        select_label="指标类型",
+        index=idx,
+        format_func=fmt,
+        key=session_key,
+        label_visibility="collapsed",
     )
-    return str(st.session_state.get(session_key, picked))
+    return picked
 
 
 def _render_method_select(
@@ -630,26 +632,76 @@ def _render_method_select(
     method_ids: List[str],
     method_key: str,
 ) -> None:
-    method_id = str(st.session_state.get(method_key, recommend_method(picked_type)))
-    if method_id not in method_ids:
-        method_id = recommend_method(picked_type)
-        st.session_state[method_key] = method_id
+    recommended = recommend_method(picked_type)
+    current = str(st.session_state.get(method_key, recommended))
+    if current not in method_ids:
+        current = recommended
+        st.session_state[method_key] = current
 
-    label = _method_option_label(picked_type, method_id)
-    rec = _is_recommended_method(picked_type, method_id)
-    face_inner = _option_label_html(label, recommended=rec)
+    try:
+        idx = method_ids.index(current)
+    except ValueError:
+        idx = method_ids.index(recommended)
 
-    _render_inference_popover_select(
-        face_id=f"mc-method-face-{row_id}",
-        face_inner=face_inner,
+    def fmt(mid: str) -> str:
+        label = method_label(picked_type, mid)
+        return f"{label}  ✓推荐" if mid == recommended else f"  {label}"
+
+    st.selectbox(
+        "统计检验方法",
         options=method_ids,
-        session_key=method_key,
-        current=method_id,
-        option_label=lambda mid, _type=picked_type: _method_option_label(_type, mid),
-        is_recommended=lambda mid, _type=picked_type: _is_recommended_method(_type, mid),
-        picker_prefix=f"mc_method_pick_{row_id}",
-        select_label="统计检验方法",
+        index=idx,
+        format_func=fmt,
+        key=method_key,
+        label_visibility="collapsed",
     )
+
+
+
+def render_core_metric_gray_thresholds(core_list):
+    """核心指标灰度下跌告警阈值配置（每个指标独立设置）。"""
+    if not core_list:
+        return
+    st.markdown("##### 核心指标 · 灰度下跌告警")
+    st.info(
+        "灰度测试期间仅做阈值比较（不做统计检验）。"
+        "若核心指标下跌超过阈值，触发告警/回滚。每个指标可独立设置。"
+    )
+    with st.expander("核心指标阈值配置", expanded=False):
+        for name in core_list:
+            mk = f"gray_t_mode_{name}"
+            vk = f"gray_t_value_{name}"
+            if mk not in st.session_state:
+                st.session_state[mk] = "相对下跌 (%)"
+            if vk not in st.session_state:
+                st.session_state[vk] = 10.0
+
+        for name in core_list:
+            with st.container(border=True):
+                c0, c1, c2 = st.columns([1.5, 1.2, 1.5])
+                with c0:
+                    st.caption(f"**{name}**")
+                with c1:
+                    st.radio(
+                        "类型", ["相对下跌 (%)", "绝对下跌"],
+                        horizontal=True, key=f"gray_t_mode_{name}", label_visibility="collapsed",
+                    )
+                with c2:
+                    mode = str(st.session_state.get(f"gray_t_mode_{name}", "相对下跌 (%)"))
+                    raw = float(st.session_state.get(f"gray_t_value_{name}", 10.0))
+                    if mode == "相对下跌 (%)":
+                        st.number_input(
+                            "阈值 (%)", 0.1, 100.0, value=max(0.1, raw),
+                            step=0.5, format="%.1f", key=f"gray_t_value_{name}",
+                            label_visibility="collapsed",
+                        )
+                    else:
+                        st.number_input(
+                            "阈值（绝对）", 0.01, value=max(0.01, raw),
+                            step=0.1, format="%.2f", key=f"gray_t_value_{name}",
+                            label_visibility="collapsed",
+                        )
+
 
 
 def render_core_metric_inference_settings(core_list: List[str]) -> None:
@@ -670,7 +722,7 @@ def render_core_metric_inference_settings(core_list: List[str]) -> None:
     prime_core_inference_widgets(core_list)
     decision_name = (st.session_state.get("core_metric") or {}).get("name")
 
-    h1, h2, h3, h4 = st.columns([2.2, 2.2, 3.0, 0.8])
+    h1, h2, h3, h4 = st.columns([2.0, 1.8, 3.0, 0.8])
     h1.markdown("**核心指标**")
     h2.markdown("**指标类型**")
     h3.markdown("**统计检验方法**")
@@ -679,16 +731,9 @@ def render_core_metric_inference_settings(core_list: List[str]) -> None:
     type_keys = list(INFERENCE_METHOD_MAP.keys())
 
     for i, name in enumerate(core_list):
-        cols = st.columns([2.2, 2.2, 3.0, 0.8])
+        cols = st.columns([2.0, 1.8, 3.0, 0.8])
         with cols[0]:
-            if name == decision_name:
-                st.markdown(
-                    f"**{name}** "
-                    f'<span style="font-size:0.75rem;color:#175CD3;">决策</span>',
-                    unsafe_allow_html=True,
-                )
-            else:
-                st.markdown(name)
+            st.markdown(f"**{name}**")
 
         with cols[1]:
             type_key = str(
@@ -1076,51 +1121,43 @@ def render_guardrail_threshold_settings(guard_list: List[str]) -> None:
         return
 
     st.markdown("##### 护栏指标阈值")
-    st.caption(
+    st.info(
         "为每个护栏指标设置可接受变化范围。"
         "默认：**绝对差异 ±5 pp** 或 **相对变化 ±20%**；可选择 **双边** 或 **单边（仅恶化）**。"
     )
 
     rules = ensure_guardrail_rules(guard_list, st.session_state.get("guardrail_rules"))
-    for i, name in enumerate(guard_list):
-        rule = rules.get(name, default_rule_for_metric(name))
-        preview = format_acceptable_range(rule)
-        with st.expander(f"{name} · 当前预设：{preview}", expanded=len(guard_list) == 1):
-            st.radio(
-                "边界类型",
-                [BOUND_TWO_SIDED, BOUND_ONE_SIDED_WORSE],
-                index=0 if rule.get("bound_type", BOUND_TWO_SIDED) == BOUND_TWO_SIDED else 1,
-                key=f"gr_bound_{i}",
-                horizontal=True,
-                help="双边：升降均不可超阈；单边（仅恶化）：仅限制实验组相对对照组变差。",
-            )
-            mode = st.radio(
-                "阈值类型",
-                [MODE_ABSOLUTE_PP, MODE_RELATIVE_PCT],
-                index=0 if rule.get("threshold_mode", MODE_ABSOLUTE_PP) == MODE_ABSOLUTE_PP else 1,
-                key=f"gr_mode_{i}",
-                horizontal=True,
-            )
-            if st.session_state.get(f"gr_mode_{i}", MODE_ABSOLUTE_PP) == MODE_ABSOLUTE_PP:
-                st.number_input(
-                    "允许幅度 (百分点 pp)",
-                    min_value=0.1,
-                    max_value=100.0,
-                    value=float(rule.get("limit_pp", 5.0)),
-                    step=0.1,
-                    format="%.1f",
-                    key=f"gr_lim_pp_{i}",
-                )
-            else:
-                st.number_input(
-                    "允许幅度 (相对 %)",
-                    min_value=0.1,
-                    max_value=200.0,
-                    value=float(rule.get("limit_rel_pct", 20.0)),
-                    step=0.5,
-                    format="%.1f",
-                    key=f"gr_lim_rel_{i}",
-                )
+    with st.expander("护栏指标阈值配置", expanded=False):
+        for i, name in enumerate(guard_list):
+            rule = rules.get(name, default_rule_for_metric(name))
+            with st.container(border=True):
+                c0, c1, c2, c3 = st.columns([1.5, 1.2, 1.2, 1.5])
+                with c0:
+                    st.caption(f"**{name}**")
+                with c1:
+                    st.radio(
+                        "边界", [BOUND_TWO_SIDED, BOUND_ONE_SIDED_WORSE],
+                        index=0 if rule.get("bound_type", BOUND_TWO_SIDED) == BOUND_TWO_SIDED else 1,
+                        key=f"gr_bound_{i}", horizontal=True, label_visibility="collapsed",
+                    )
+                with c2:
+                    st.radio(
+                        "类型", [MODE_ABSOLUTE_PP, MODE_RELATIVE_PCT],
+                        index=0 if rule.get("threshold_mode", MODE_ABSOLUTE_PP) == MODE_ABSOLUTE_PP else 1,
+                        key=f"gr_mode_{i}", horizontal=True, label_visibility="collapsed",
+                    )
+                with c3:
+                    cur_mode = st.session_state.get(f"gr_mode_{i}", MODE_ABSOLUTE_PP)
+                    if cur_mode == MODE_ABSOLUTE_PP:
+                        st.number_input(
+                            "幅度 (pp)", 0.1, 100.0, value=float(rule.get("limit_pp", 5.0)),
+                            step=0.1, format="%.1f", key=f"gr_lim_pp_{i}", label_visibility="collapsed",
+                        )
+                    else:
+                        st.number_input(
+                            "幅度 (%)", 0.1, 200.0, value=float(rule.get("limit_rel_pct", 20.0)),
+                            step=0.5, format="%.1f", key=f"gr_lim_rel_{i}", label_visibility="collapsed",
+                        )
 
 
 def render_metrics_summary(*, use_saved_snapshot: bool = True) -> None:
@@ -1142,45 +1179,40 @@ def render_metrics_summary(*, use_saved_snapshot: bool = True) -> None:
     core_params = st.session_state.get("core_metric")
 
     with st.expander("当前指标配置（已保存）", expanded=True):
-        st.write(f"**北极星指标：** {north if north else '未设置'}")
-        if core_list:
-            tags = " ".join(f"`{m}`" for m in core_list)
-            st.markdown(f"**核心指标（{len(core_list)}）：** {tags}")
+        if not north and not core_list and not guards:
+            st.caption("尚未保存任何指标配置。")
         else:
-            st.warning("尚未选择核心指标。")
-        if core_params:
-            type_desc = core_params.get("inference_type_label") or core_params.get("type", "—")
-            st.caption(
-                f"样本量决策指标：**{core_params['name']}**（{type_desc}）"
-            )
-        if core_list and inf_cfg:
-            for name in core_list:
-                item = inf_cfg.get(name, {})
-                eff_type = _effective_inference_type(
-                    name, item.get("inference_type", AUTO_INFERENCE_SETTING)
-                )
-                eff_method = item.get("test_method", AUTO_INFERENCE_SETTING)
-                if _normalize_inference_setting(eff_method) == AUTO_INFERENCE_SETTING:
-                    eff_method = recommend_method(eff_type)
-                type_label = _type_option_label(eff_type)
-                method_label_text = _method_option_label(eff_type, eff_method)
-                st.markdown(
-                    f'<p style="font-size:0.875rem;color:#31333f;margin:0.2rem 0;">'
-                    f"· <strong>{name}</strong> 指标类型：{type_label} · "
-                    f"检验：{method_label_text}</p>",
-                    unsafe_allow_html=True,
-                )
-        if guards:
-            tags = " ".join(f"`{m}`" for m in guards)
-            st.markdown(f"**护栏指标（{len(guards)}）：** {tags}")
-            for g in guards:
-                r = rules.get(g, default_rule_for_metric(g))
-                st.caption(
-                    f"· **{g}**：{format_acceptable_range(r)}"
-                    f"（{r.get('bound_type', BOUND_TWO_SIDED)}）"
-                )
-        else:
-            st.caption("**护栏指标：** 无")
+            if north:
+                st.markdown(f"**北极星指标**  \n&nbsp;&nbsp;• {north}")
+
+            if core_list:
+                st.markdown(f"**核心指标 ({len(core_list)})**")
+                for name in core_list:
+                    item = inf_cfg.get(name, {})
+                    eff_type = _effective_inference_type(
+                        name, item.get("inference_type", AUTO_INFERENCE_SETTING)
+                    )
+                    eff_method = item.get("test_method", AUTO_INFERENCE_SETTING)
+                    if _normalize_inference_setting(eff_method) == AUTO_INFERENCE_SETTING:
+                        eff_method = recommend_method(eff_type)
+                    type_label = _type_option_label(eff_type)
+                    method_label_text = _method_option_label(eff_type, eff_method)
+                    st.markdown(
+                        f"&nbsp;&nbsp;• {name} &nbsp;({type_label}，{method_label_text})"
+                    )
+            else:
+                st.warning("尚未选择核心指标。")
+
+            if guards:
+                st.markdown(f"**护栏指标 ({len(guards)})**")
+                for g in guards:
+                    r = rules.get(g, default_rule_for_metric(g))
+                    st.markdown(
+                        f"&nbsp;&nbsp;• {g} &nbsp;({format_acceptable_range(r)}，"
+                        f"{r.get('bound_type', BOUND_TWO_SIDED)})"
+                    )
+            else:
+                st.caption("**护栏指标：** 无")
 
 
 def get_configured_inference_type(metric_name: str) -> str:
@@ -1211,7 +1243,7 @@ def render_configured_metric_type_readonly(metric_name: str) -> Tuple[str, str, 
         f'<p style="font-size:0.92rem;color:#101828;margin:0 0 0.25rem 0;">{type_label}</p>',
         unsafe_allow_html=True,
     )
-    st.caption("沿用「指标配置」中的设定；如需修改请返回指标配置页。")
+    st.success("✅ 已沿用「指标配置」中的设定；如需修改请返回指标配置页。")
     return type_key, type_label, core_type
 
 
@@ -1342,6 +1374,7 @@ def render_metric_config():
     core_list = render_core_metrics_card()
     if core_list:
         render_core_metric_inference_settings(core_list)
+        render_core_metric_gray_thresholds(core_list)
     guard_list = render_guardrail_metrics_card()
     if guard_list:
         render_guardrail_threshold_settings(guard_list)

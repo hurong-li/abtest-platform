@@ -107,7 +107,10 @@ def enrich_guardrail_row(row: Dict[str, Any], rule: Dict[str, Any]) -> Dict[str,
         bc = float(ctrl_str) / 100.0
         bt = float(treat_str) / 100.0
     except ValueError:
-        bc, bt = 0.0, 0.0
+        out = {k: v for k, v in row.items() if not str(k).startswith("_")}
+        out["可接受范围（用户预设）"] = format_acceptable_range(rule)
+        out["状态"] = "⚠️ 数据不可用（无法解析数值）"
+        return out
 
     icon, _label, message = evaluate_guardrail_status(name, bc, bt, rule)
     out = {k: v for k, v in row.items() if not str(k).startswith("_")}

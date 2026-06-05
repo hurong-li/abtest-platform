@@ -1,3 +1,6 @@
+"""A/B 统计量：样本量、流量分析、实验天数。"""
+
+import hashlib
 import math
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -209,7 +212,8 @@ def assign_experiment_days_cumulative(
 def assign_experiment_day(user_id: Any, experiment_days: int) -> int:
     """兼容旧逻辑；新代码请用 assign_experiment_days_cumulative。"""
     days = max(int(experiment_days), 1)
-    return (hash(str(user_id)) % days) + 1
+    h = int(hashlib.md5(str(user_id).encode("utf-8")).hexdigest()[:8], 16)
+    return (h % days) + 1
 
 
 def core_metric_column(metric_name: str) -> str:

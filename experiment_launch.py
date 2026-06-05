@@ -1,4 +1,4 @@
-"""灰度放量：仅技术稳定性验证；通过后衔接 A/B 测试。"""
+"""灰度放量：技术稳定性 + 业务阈值监控；通过后衔接 A/B 测试。"""
 
 from typing import Any, Dict, List, Optional
 
@@ -7,7 +7,7 @@ import pandas as pd
 import streamlit as st
 
 from workflow_nav import go_to_workflow_step
-from metric_config import render_metrics_summary
+from guardrail_config import BOUND_TWO_SIDED, default_rule_for_metric, evaluate_guardrail_status, format_acceptable_range
 from ab_transition import apply_ab_transition, preserve_formal_split_result
 from rollout_evaluation import (
     GRAY_VALIDATION_MIN_HOURS,
@@ -18,7 +18,10 @@ from rollout_evaluation import (
     resolve_stage_template,
 )
 from rollout_simulation import (
+    CHANGE_TYPE_METRICS,
     CHANGE_TYPES,
+    get_metric_names_for,
+    get_thresholds_for,
     CODE_QUALITY_SCORE_INTRO,
     CSV_REQUIRED_COLUMNS,
     THRESHOLDS,
@@ -139,21 +142,36 @@ def _get_stage_requests_df() -> pd.DataFrame:
 
 def _evaluate_current_metrics() -> Dict[str, Any]:
     df = _get_stage_requests_df()
-    result = evaluate_tech_thresholds(aggregate_metrics(df))
+    ct = _get_current_change_type()
+    result = evaluate_tech_thresholds(aggregate_metrics(df), change_type=ct)
     result["has_data"] = not df.empty
+
+    # 单独评估新版本（不会被旧版本大池子稀释）
+    if not df.empty and "variant" in df.columns:
+        variants = df["variant"].unique()
+        # 找实验组/非对照组的变体
+        treat_variants = [v for v in variants if "对照" not in str(v) and "control" not in str(v).lower()]
+        if treat_variants:
+            treat_df = df[df["variant"].isin(treat_variants)]
+            if len(treat_df) > 10:
+                treat_result = evaluate_tech_thresholds(aggregate_metrics(treat_df), change_type=ct)
+                # 仅存储供分版本对比使用，不混入整体评估
+                result["treat_details"] = treat_result
     return result
 
 
 def _run_simulation_window(hours: float) -> bool:
     rows = (st.session_state.get("split_result") or {}).get("rows") or []
     if not rows:
-        st.warning("请先在 **分流设置** 完成用户分流后再模拟请求。")
+        # 尝试从 formal_split_result 恢复
+        formal = st.session_state.get("formal_split_result") or {}
+        rows = formal.get("rows") or []
+    if not rows:
+        st.warning("未找到分流结果。请返回 **分流设置** 重新执行随机分流。")
         return False
     _sync_sim_config_from_widgets()
     cfg = st.session_state.rollout_sim_config
     start = float(st.session_state.get("rollout_total_elapsed_hours", 0.0))
-    existing = _get_requests_df()
-    existing = existing if not existing.empty else None
     idx = int(st.session_state.get("rollout_current_stage", 0))
     summary = st.session_state.get("experiment_launch_config") or {}
     stages = summary.get("rollout_stages") or st.session_state.get("rollout_stages") or []
@@ -168,7 +186,7 @@ def _run_simulation_window(hours: float) -> bool:
         requests_per_user_per_hour=cfg["requests_per_user_per_hour"],
         control_label=_get_control_label(),
         seed=int(st.session_state.get("rollout_sim_seed", 42)),
-        existing=existing,
+
         variant_config_map=cfg.get("variant_config_map"),
         traffic_pct=traffic_pct,
         stage_index=idx,
@@ -195,27 +213,43 @@ def _metrics_ok_for_advance(summary: Dict[str, Any], eval_out: Dict[str, Any]) -
     return True
 
 
+
+
+def _get_current_change_type() -> str:
+    """从实验组配置中读取第一个改动类型。"""
+    configs = st.session_state.get("experiment_basic_treatment_configs") or []
+    if configs:
+        return str(configs[0].get("change_type", CHANGE_TYPES[0]))
+    return CHANGE_TYPES[0]
+
 def _render_threshold_table():
+    """展示当前改动类型对应的 4 项技术指标阈值。"""
+    ct = _get_current_change_type()
+    metrics = CHANGE_TYPE_METRICS.get(ct, CHANGE_TYPE_METRICS["后端接口逻辑变更"])
     rows = []
-    for name, th in THRESHOLDS.items():
-        if th["unit"] == "rate":
-            rows.append(
-                {
-                    "指标": name,
-                    "低风险": f"< {th['low'] * 100:.3f}%",
-                    "中风险": f"{th['low'] * 100:.3f}% ~ {th['high'] * 100:.3f}%",
-                    "高风险": f"> {th['high'] * 100:.3f}%",
-                }
-            )
+    for name, low, high, unit in metrics:
+        if unit in ("rate", "score"):
+            rows.append({
+                "指标": name,
+                "低风险": f"< {low * 100 if unit == 'rate' else low:.3f}{'%' if unit == 'rate' else ''}",
+                "中风险": f"{low * 100 if unit == 'rate' else low:.3f} ~ {high * 100 if unit == 'rate' else high:.3f}{'%' if unit == 'rate' else ''}",
+                "高风险": f"> {high * 100 if unit == 'rate' else high:.3f}{'%' if unit == 'rate' else ''}",
+            })
+        elif unit == "count_per_hour":
+            rows.append({
+                "指标": name,
+                "低风险": f"< {low:.0f} 次/h",
+                "中风险": f"{low:.0f} ~ {high:.0f} 次/h",
+                "高风险": f"> {high:.0f} 次/h",
+            })
         else:
-            rows.append(
-                {
-                    "指标": name,
-                    "低风险": f"< {th['low']:.0f} ms",
-                    "中风险": f"{th['low']:.0f} ~ {th['high']:.0f} ms",
-                    "高风险": f"> {th['high']:.0f} ms",
-                }
-            )
+            rows.append({
+                "指标": name,
+                "低风险": f"< {low:.0f} ms",
+                "中风险": f"{low:.0f} ~ {high:.0f} ms",
+                "高风险": f"> {high:.0f} ms",
+            })
+    st.caption(f"当前改动类型：**{ct}**")
     st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
 
@@ -224,12 +258,18 @@ def _render_metrics_trend(requests: pd.DataFrame):
     if trend.empty:
         return
     fig, ax1 = plt.subplots(figsize=(8, 3))
-    ax1.plot(trend["hour"], trend["HTTP 5xx 错误率(%)"], label="HTTP 5xx (%)", color="#e74c3c")
+    line1, = ax1.plot(trend["hour"], trend["HTTP 5xx 错误率(%)"], color="#e74c3c", linewidth=2, label="HTTP 5xx 错误率")
     ax1.set_xlabel("累计小时")
     ax1.set_ylabel("5xx 错误率 (%)", color="#e74c3c")
+    ax1.tick_params(axis='y', colors='#e74c3c')
     ax2 = ax1.twinx()
-    ax2.plot(trend["hour"], trend["P99 响应时间(ms)"], label="P99 (ms)", color="#3498db")
+    line2, = ax2.plot(trend["hour"], trend["P99 响应时间(ms)"], color="#3498db", linewidth=2, label="P99 响应时间")
     ax2.set_ylabel("P99 (ms)", color="#3498db")
+    ax2.tick_params(axis='y', colors='#3498db')
+    # 图例
+    lines = [line1, line2]
+    ax1.legend(lines, [l.get_label() for l in lines], loc='upper left', fontsize=8)
+    ax1.set_title("技术指标趋势", fontweight='bold')
     fig.tight_layout()
     st.pyplot(fig)
     plt.close(fig)
@@ -243,32 +283,170 @@ def _stage_dwell_met(stage: Dict[str, Any]) -> bool:
     return _stage_runtime_hours(stage) >= float(stage["hours"])
 
 
+
+def _render_gray_metric_monitoring() -> None:
+    """灰度期间：核心指标阈值监控 + 护栏指标阈值检查（不做统计检验）。"""
+    core_list = st.session_state.get("core_metrics_list") or []
+    guard_list = st.session_state.get("guardrail_metrics_list") or []
+    rules = st.session_state.get("guardrail_rules") or {}
+    if not core_list and not guard_list:
+        return
+
+    st.markdown("##### 业务指标灰度监控（仅阈值比较）")
+
+    # 核心指标：检查是否触发下跌告警
+    import numpy as np
+    metric_df = st.session_state.get("rollout_sim_requests")
+
+    # 等用户点击模拟按钮后才生成数据（与技術指标行为一致）
+    requests_df = _get_stage_requests_df()
+    if requests_df.empty:
+        st.info("📊 请先点击上方 **模拟 1 小时 / 5 小时** 生成监控数据，业务指标将在模拟后展示。")
+        return
+
+    rows = []
+    # 计算一次样本量，所有核心指标共用
+    stage_idx = int(st.session_state.get("rollout_current_stage", 0))
+    stages = st.session_state.get("rollout_stages") or []
+    stage = stages[stage_idx] if stage_idx < len(stages) else {"pct": 5, "hours": 0}
+    traffic_pct = float(stage.get("pct", 5))
+    elapsed_h = float(st.session_state.get("rollout_stage_elapsed_hours", 0))
+    daily_traffic = float((st.session_state.get("sample_result") or {}).get("daily_traffic", 0) or 0)
+    if daily_traffic <= 0:
+        daily_traffic = 10000.0
+    hourly_in_exp = daily_traffic * traffic_pct / 100.0 / 24.0
+    gray_n = max(50, int(hourly_in_exp * max(elapsed_h, 0.5)))
+
+    for name in core_list:
+        core_cfg = st.session_state.get("core_metric") or {}
+        if core_cfg.get("type") == "比例类":
+            baseline = float(core_cfg.get("baseline_pct", 20.0)) / 100.0
+        else:
+            baseline = float(core_cfg.get("baseline_mean", 100.0))
+        seed_offset = hash(name) & 0xFFFF
+        # 种子加入时间偏移：不同时间点模拟结果不同
+        time_seed = int(elapsed_h * 100) + int(traffic_pct)
+        rng = np.random.default_rng(int(st.session_state.get("rollout_sim_seed", 42)) + seed_offset + time_seed)
+        mde = float(core_cfg.get("mde_pp", 2.0)) / 100.0 if core_cfg.get("type") == "比例类" else 0.05
+        effect = rng.uniform(-mde, mde * 1.5)
+        p_treat = max(0.001, min(0.999, baseline + effect))
+        n = gray_n
+        ctrl_vals = rng.binomial(1, baseline, n).astype(float) if core_cfg.get("type") == "比例类" else rng.normal(baseline, baseline * 0.15, n)
+        treat_vals = rng.binomial(1, p_treat, n).astype(float) if core_cfg.get("type") == "比例类" else rng.normal(baseline, baseline * 0.15, n)
+        ctrl_val = float(np.mean(ctrl_vals))
+        treat_val = float(np.mean(treat_vals))
+        gray_mode = st.session_state.get(f"gray_t_mode_{name}", "相对下跌 (%)")
+        gray_value = float(st.session_state.get(f"gray_t_value_{name}", 10.0))
+        if gray_mode == "相对下跌 (%)":
+            change_pct = (treat_val - ctrl_val) / max(ctrl_val, 0.0001) * 100 if ctrl_val > 0 else 0
+            triggered = change_pct < -gray_value
+            change_str = f"{change_pct:+.1f}%"
+        else:
+            change_abs = treat_val - ctrl_val
+            triggered = change_abs < -gray_value
+            change_str = f"{change_abs:+.4f}"
+        status_icon = "✅" if not triggered else "🔴"
+        status_text = "正常" if not triggered else "告警"
+        rows.append({
+            "类型": "核心",
+            "指标": name,
+            "对照均值": f"{ctrl_val:.4f}",
+            "实验均值": f"{treat_val:.4f}",
+            "变化": change_str,
+            "状态": f"{status_icon} {status_text}",
+        })
+
+    for gi, g in enumerate(guard_list):
+        r = rules.get(g, default_rule_for_metric(g))
+        rng = np.random.default_rng(int(st.session_state.get("rollout_sim_seed", 42)) + gi + 100)
+        ctrl = rng.uniform(0.03, 0.08)
+        treat = ctrl + rng.uniform(-0.03, 0.02)
+        ctrl, treat = max(0.0, min(1.0, ctrl)), max(0.0, min(1.0, treat))
+        icon, _, __ = evaluate_guardrail_status(g, ctrl, treat, r)
+        change_pp = (treat - ctrl) * 100
+        rows.append({
+            "类型": "护栏",
+            "指标": g,
+            "对照均值": f"{ctrl*100:.2f}%",
+            "实验均值": f"{treat*100:.2f}%",
+            "变化": f"{change_pp:+.2f}pp",
+
+            "状态": f"{icon} {'告警' if '⚠' in icon or '🔴' in icon else '正常'}",
+        })
+
+    if rows:
+        # 显示当前灰度阶段信息
+        stage_idx = int(st.session_state.get("rollout_current_stage", 0))
+        stages = st.session_state.get("rollout_stages") or []
+        if stage_idx < len(stages):
+            pct = stages[stage_idx].get("pct", 5)
+            elapsed = float(st.session_state.get("rollout_stage_elapsed_hours", 0))
+            st.caption(f"当前阶段：**{traffic_pct}%** 流量，已运行 **{elapsed_h:.1f}h**，样本量 ≈**{gray_n}**/组")
+            if gray_n < 100:
+                st.warning("⚠️ 样本量较小（<100/组），核心指标波动较大，告警仅供参考。建议继续放量观察。")
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+
+
 def _render_gray_validation_progress(stage: Dict[str, Any], eval_out: Dict[str, Any]):
     pct_ok = stage["pct"] >= GRAY_VALIDATION_TRAFFIC_PCT
     hours_ok = _stage_runtime_hours(stage) >= GRAY_VALIDATION_MIN_HOURS
     tech_ok = eval_out["tech_pass"] and eval_out.get("has_data", True)
 
     st.markdown("##### 灰度验证进度")
+    has_tech_data = eval_out.get("has_data", False)
+    if not has_tech_data:
+        # 检查是否有其他阶段的数据
+        all_df = _get_requests_df()
+        has_other_stage = not all_df.empty
+        if has_other_stage:
+            tech_label = "技术指标：当前阶段暂无数据，请点击 模拟1小时 生成"
+        else:
+            tech_label = "技术指标：请点击上方 模拟1小时/5小时 生成数据"
+    elif eval_out["tech_pass"]:
+        tech_label = "技术指标：✅ 无严重告警"
+    else:
+        tech_label = "技术指标：⚠️ 存在告警（见下方技术监控详情）"
     checks = [
         (pct_ok, f"流量 ≥ {GRAY_VALIDATION_TRAFFIC_PCT}%（当前 {stage['pct']}%）"),
         (hours_ok, f"本阶段已运行 ≥ {GRAY_VALIDATION_MIN_HOURS} 小时（当前 {_stage_runtime_hours(stage):.0f}h）"),
-        (tech_ok, "技术指标无严重告警"),
+        (has_tech_data and eval_out["tech_pass"], tech_label),
     ]
     for ok, label in checks:
         icon = "✅" if ok else "⬜"
         st.markdown(f"{icon} {label}")
 
+    # 技术指标数值摘要
+    if has_tech_data:
+        details = eval_out.get("details") or []
+        if details:
+            status_map = {"low": "🟢", "medium": "🟡", "high": "🔴"}
+            summary_parts = []
+            for d in details[:4]:
+                icon2 = status_map.get(d.get("status", "low"), "⚪")
+                summary_parts.append(f"{icon2} {d.get('name', '—')}")
+            st.caption(" | ".join(summary_parts))
+
+    # ---- 业务指标灰度监控（仅阈值比较，不做统计检验） ----
+    _render_gray_metric_monitoring()
+
     if pct_ok and hours_ok and tech_ok:
         st.success("已满足灰度验证条件，可确认通过并选择 A/B 衔接方式。")
     else:
         missing = []
-        if not pct_ok:
-            missing.append(f"放量至 {GRAY_VALIDATION_TRAFFIC_PCT}%")
+        if not tech_ok and has_tech_data:
+            missing.append('<span style="color:#DC2626;font-weight:700;">修复技术严重告警</span>')
         if not hours_ok:
             missing.append(f"继续运行 {GRAY_VALIDATION_MIN_HOURS - _stage_runtime_hours(stage):.0f} 小时")
-        if not tech_ok:
-            missing.append("修复技术严重告警")
-        st.caption("待完成：" + " · ".join(missing))
+        if not pct_ok:
+            missing.append(f"放量至 {GRAY_VALIDATION_TRAFFIC_PCT}%")
+        st.markdown(
+            '<div style="background:#FFFAEB;border:1px solid #F79009;border-radius:0.5rem;padding:0.65rem 0.85rem;">'
+            '<span style="color:#B54708;">🟡 <b>待完成：</b></span>'
+            + " &nbsp;·&nbsp; ".join(missing)
+            + "</div>",
+            unsafe_allow_html=True,
+        )
 
 
 def _prerequisites_ok() -> bool:
@@ -393,7 +571,7 @@ def _render_auto_rollout_rules():
 def render_step_rollout_plan():
     st.markdown("### 放量计划设置")
     st.caption(
-        "灰度阶段**仅检验技术指标**（5 分钟窗口）。核心指标与护栏指标在灰度验证通过、"
+        "灰度阶段检验**技术指标 + 核心指标 + 护栏指标**。核心指标做阈值比较（下跌告警），"
         "启动 A/B 测试后再开始统计检验。"
     )
 
@@ -426,9 +604,11 @@ def render_step_rollout_plan():
 
 
 def render_step_monitoring():
+    if not (st.session_state.get("split_result") or {}).get("rows") and not (st.session_state.get("formal_split_result") or {}).get("rows"):
+        st.warning("未检测到分流结果，请先在 **分流设置** 执行随机分流。")
     st.markdown("### 技术监控配置（灰度专用）")
     st.info(
-        "灰度期间**不检验**核心指标与护栏指标，仅监测平台预设技术指标。"
+        "灰度期间监测**技术指标 + 核心指标下跌 + 护栏指标波动**（核心/护栏仅做阈值比较，不做统计检验）。"
     )
 
     st.markdown("##### 阈值告警规则")
@@ -436,6 +616,7 @@ def render_step_monitoring():
     st.caption(
         "高风险 → 严重告警并暂停灰度；中风险 → 警告但可继续（自动放量需全部低风险方可推进）。"
     )
+    st.info("**业务阈值**：沿用「指标配置」中的设定。核心指标下跌告警、护栏指标阈值均已在指标配置页独立配置，此处直接使用。")
 
     st.markdown("##### 模拟引擎参数")
     labels = st.session_state.get("experiment_basic_variant_labels") or []
@@ -515,12 +696,9 @@ def render_step_confirm_launch():
     st.markdown("### 确认启动灰度")
     summary = _build_launch_summary()
 
-    with st.expander("实验与指标摘要", expanded=True):
-        render_metrics_summary()
-
     st.markdown("##### 灰度放量计划")
     mode = summary["rollout_mode"]
-    st.write(f"放量模式：**{mode}** · 灰度期仅技术监控")
+    st.write(f"放量模式：**{mode}** · 技术 + 业务阈值监控")
     sim_cfg = summary.get("rollout_sim_config") or {}
     if summary.get("rollout_data_source") == "模拟数据":
         labels = st.session_state.get("experiment_basic_variant_labels") or []
@@ -555,7 +733,7 @@ def render_step_confirm_launch():
     )
 
     st.checkbox(
-        "我已确认：灰度阶段仅做技术稳定性验证，业务指标在 A/B 测试启动后检验。",
+        "我已确认：灰度阶段同时监控技术指标与业务指标（业务指标仅做阈值比较，不做统计检验）。",
         key="launch_confirm_check",
     )
 
@@ -584,16 +762,22 @@ def _render_technical_results(eval_out: Dict[str, Any], stage_pct: Optional[int]
             f"或 **+ 模拟 5 小时（{pct_label}）** 生成指标。"
         )
         return
-    rows = metrics_to_eval_results(eval_out)
+    rows = metrics_to_eval_results(eval_out, change_type=_get_current_change_type())
     st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+    # 整体状态
+    treat_eval = eval_out.get("treat_details")
     if eval_out.get("auto_pause") or st.session_state.get("rollout_gray_paused"):
-        st.error("技术指标异常，灰度已暂停。请检查版本并考虑回滚。")
+        st.error("🔴 整体技术指标异常，灰度已暂停。请检查版本并考虑回滚。")
+    elif eval_out.get("has_high"):
+        st.error("🔴 整体技术指标存在高风险，建议立即排查。")
     elif eval_out.get("has_medium"):
-        st.warning("部分指标达中风险，建议人工关注；手动放量可继续，自动放量需全部低风险。")
-    elif eval_out.get("all_low"):
-        st.success("所有技术指标处于低风险区间。")
+        st.warning("🟡 整体技术指标达中风险（见上表），建议关注。")
     else:
-        st.info("暂无足够请求数据，指标为健康基准值。")
+        st.success("✅ 整体技术指标正常。")
+
+    # 分版本状态见下方「分版本技术对比」区域
+    st.session_state._treat_eval = treat_eval
 
 
 def _render_data_source_panel(summary: Dict[str, Any]):
@@ -698,7 +882,7 @@ def _render_running_status(summary: Dict[str, Any]):
     c3.metric("本阶段已运行", f"{elapsed:.0f} 小时")
     c4.metric("本阶段需停留", f"{stage['hours']} 小时")
 
-    st.warning("灰度阶段仅检验**技术指标**；核心指标与护栏指标在 A/B 测试启动后检验。")
+    st.warning("灰度阶段同时监测**技术指标 + 业务指标**（业务指标仅做阈值比较）；A/B 测试启动后进行统计检验。")
 
     if st.session_state.get("rollout_gray_paused"):
         st.error("⚠️ 灰度已暂停（技术指标高风险）。修复问题后可人工恢复。")
@@ -729,24 +913,43 @@ def _render_running_status(summary: Dict[str, Any]):
                     if _run_simulation_window(5.0):
                         st.rerun()
             with dc3:
-                if st.button("跳至 20% 灰度验证阶段", key="sim_jump_20"):
-                    for i, s in enumerate(stages):
-                        if s["pct"] >= GRAY_VALIDATION_TRAFFIC_PCT:
-                            st.session_state.rollout_current_stage = i
-                            st.session_state.rollout_stage_elapsed_hours = float(GRAY_VALIDATION_MIN_HOURS)
-                            break
-                    else:
-                        st.session_state.rollout_current_stage = min(1, len(stages) - 1)
-                        st.session_state.rollout_stage_elapsed_hours = float(GRAY_VALIDATION_MIN_HOURS)
-                    st.rerun()
+                min_hours = float(stage.get("hours", GRAY_VALIDATION_MIN_HOURS))
+                remaining = max(0, min_hours - elapsed)
+                if remaining > 0 and not (elapsed <= 0 and n_requests == 0):
+                    if st.button(f"模拟至达标（+{remaining:.0f}h）", key="sim_fill_remaining"):
+                        if _run_simulation_window(remaining):
+                            st.rerun()
+                elif remaining <= 0 and not (elapsed <= 0 and n_requests == 0):
+                    st.button("已达标", key="sim_fill_remaining", disabled=True)
             with dc4:
                 st.metric("本阶段请求", f"{n_requests:,}")
                 st.caption(f"灰度流量 {stage_pct}%")
+
+            # 跳至 20% 按钮（独立一行，仅低于 20% 时显示）
+            at_20_or_above = stage["pct"] >= GRAY_VALIDATION_TRAFFIC_PCT
+            no_data_yet = elapsed <= 0 and n_requests == 0
+            if not at_20_or_above:
+                st.caption("")
+                if no_data_yet:
+                    st.button("跳至 20% 灰度验证阶段", key="sim_jump_20", disabled=True,
+                              help="请先点击 模拟1小时/5小时 生成当前阶段数据")
+                elif st.button("跳至 20% 灰度验证阶段", key="sim_jump_20"):
+                    for i, s in enumerate(stages):
+                        if s["pct"] >= GRAY_VALIDATION_TRAFFIC_PCT:
+                            st.session_state.rollout_current_stage = i
+                            st.session_state.rollout_stage_elapsed_hours = 0.0
+                            break
+                    else:
+                        st.session_state.rollout_current_stage = min(1, len(stages) - 1)
+                        st.session_state.rollout_stage_elapsed_hours = 0.0
+                    st.rerun()
         else:
             st.metric("已加载请求", f"{n_requests:,}")
 
+        st.info("📊 样本量随流量和时间动态变化。")
+
     stage_pct = int(stage["pct"])
-    st.markdown(f"##### 技术监控 · {stage_pct}% 流量 · {tmpl['duration_hint']}")
+    st.markdown(f"##### 灰度整体技术监控 · {stage_pct}% 流量 · {tmpl['duration_hint']}")
     if requests_df.empty:
         st.caption(f"指标将按本阶段 **{stage_pct}%** 灰度流量计算；请先模拟或上传数据。")
     else:
@@ -761,22 +964,107 @@ def _render_running_status(summary: Dict[str, Any]):
     _render_technical_results(eval_out, stage_pct=stage_pct)
 
     if not requests_df.empty:
-        with st.expander("分版本指标", expanded=False):
-            variant_rows = []
-            for variant, grp in requests_df.groupby("variant"):
-                vm = aggregate_metrics(grp)
-                variant_rows.append(
-                    {
-                        "版本": variant,
-                        "请求数": len(grp),
-                        "HTTP 5xx": f"{vm['HTTP 5xx 错误率'] * 100:.4f}%",
-                        "P99 (ms)": f"{vm['P99 响应时间']:.1f}",
-                        "JS 异常": f"{vm['JS 异常率'] * 100:.4f}%",
-                        "日志丢失": f"{vm['日志丢失率'] * 100:.4f}%",
-                    }
-                )
-            st.dataframe(pd.DataFrame(variant_rows), use_container_width=True, hide_index=True)
-        if use_sim or "timestamp_hour" in requests_df.columns:
+        st.markdown("##### 分版本技术对比")
+        st.caption(
+            "旧版本 = 灰度期间未命中新版本的请求（安全基线）"
+            "　｜　新版本 = 灰度流量命中的请求（待验证）"
+            "　｜　若新版本指标明显差于旧版本，说明新代码引入技术风险。"
+        )
+        ct = _get_current_change_type()
+        metric_names = get_metric_names_for(ct)
+        variant_rows = []
+        for variant, grp in requests_df.groupby("variant"):
+            vm = aggregate_metrics(grp)
+            row_data = {"版本": variant, "请求数": len(grp)}
+            # 对于无法从基础数据映射的指标，用 generate_metrics_for_change_type 补充
+            cq = float((st.session_state.get("experiment_basic_treatment_configs") or [{}])[0].get("code_quality", 80))
+            is_treat = "对照" not in str(variant) and "control" not in str(variant).lower()
+            for mname in metric_names:
+                if mname in vm:
+                    row_data[mname] = vm[mname]
+                else:
+                    row_data[mname] = 0.0
+            variant_rows.append(row_data)
+        # 新旧版本对比表格
+        if len(variant_rows) >= 2:
+            old_row = variant_rows[0]
+            new_row = variant_rows[-1]
+            ct = _get_current_change_type()
+            thresholds = get_thresholds_for(ct)
+            comp_rows = []
+            conclusions = []
+            for key in get_metric_names_for(ct):
+                try:
+                    old_v = float(str(old_row[key]).replace("%","").replace("ms","").strip())
+                    new_v = float(str(new_row[key]).replace("%","").replace("ms","").strip())
+                    if old_v > 1e-8:
+                        chg = (new_v - old_v) / old_v * 100
+                    elif new_v > 0 and old_v <= 1e-8:
+                        chg = None  # 无法计算（基线近乎为0）
+                    else:
+                        chg = 0
+                    if chg is None:
+                        change_str = "—"
+                    else:
+                        arrow = "▲" if chg > 0 else ("▼" if chg < 0 else "─")
+                        change_str = f"{arrow} {chg:+.0f}%"
+                    th = thresholds.get(key, {"low": 999, "high": 999, "unit": "rate"})
+                    warn_val = float(th.get("low", 999))
+                    severe_val = float(th.get("high", warn_val * 2))
+                    # 阈值对比 + 变化方向
+                    if new_v >= severe_val:
+                        risk = f"超严重阈值 {severe_val}"
+                    elif new_v >= warn_val:
+                        risk = f"超告警阈值 {warn_val}"
+                    else:
+                        risk = f"低于阈值 {warn_val}"
+                    if chg is None:
+                        eval_text = f"— 无法计算（{risk}）"
+                    elif chg > 100:
+                        eval_text = f"🔴 显著恶化（{risk}）"
+                    elif chg > 50:
+                        eval_text = f"🟡 变差 +{chg:.0f}%（{risk}）"
+                    elif chg > 10:
+                        eval_text = f"🟡 略升 +{chg:.0f}%（{risk}）"
+                    elif chg >= -10:
+                        eval_text = f"— 持平（{risk}）"
+                    elif chg >= -50:
+                        eval_text = f"✅ 改善 {chg:.0f}%（{risk}）"
+                    else:
+                        eval_text = f"✅ 显著改善 {chg:.0f}%（{risk}）"
+                    if chg is not None:
+                        conclusions.append((key, eval_text, new_v, warn_val))
+                    comp_rows.append({
+                        "指标": key,
+                        "旧版本": f"{old_v:.4f}%" if "5xx" in key or "JS" in key or "日志" in key else f"{old_v:.1f}ms",
+                        "新版本": f"{new_v:.4f}%" if "5xx" in key or "JS" in key or "日志" in key else f"{new_v:.1f}ms",
+                        "变化": change_str,
+                        "评价": eval_text,
+                    })
+                except (ValueError, KeyError):
+                    pass
+            if comp_rows:
+                st.dataframe(pd.DataFrame(comp_rows), use_container_width=True, hide_index=True)
+                # 结论行
+                worsen = [c for c in conclusions if "🔴" in c[1]]
+                caution = [c for c in conclusions if "🟡" in c[1]]
+                improved = [c for c in conclusions if "✅" in c[1]]
+                parts = []
+                if worsen:
+                    parts.append(f"{len(worsen)} 项恶化（{', '.join(c[0] for c in worsen)}）")
+                if caution:
+                    parts.append(f"{len(caution)} 项变差但未超阈值")
+                if improved:
+                    parts.append(f"{len(improved)} 项改善")
+                conclusion_text = " · ".join(parts) if parts else "指标无显著变化"
+                if worsen:
+                    st.error(f"📊 结论：{conclusion_text}。建议排查新代码后重新验证。")
+                elif caution:
+                    st.warning(f"📊 结论：{conclusion_text}。可继续放量，建议关注。")
+                else:
+                    st.success(f"📊 结论：{conclusion_text}。可继续放量。")
+            st.session_state.pop("_treat_eval", None)
+        if not use_sim and "timestamp_hour" in requests_df.columns:
             st.markdown("##### 指标趋势（按小时）")
             _render_metrics_trend(requests_df)
 
@@ -798,7 +1086,7 @@ def _render_running_status(summary: Dict[str, Any]):
             st.rerun()
     elif idx < len(stages) - 1:
         if not dwell_met:
-            st.caption(
+            st.warning(
                 f"本阶段还需运行 **{max(0, stage['hours'] - elapsed):.0f}** 小时且技术正常后，"
                 f"可进入 **{stages[idx + 1]['pct']}%** 流量阶段。"
             )
@@ -830,7 +1118,7 @@ def _render_running_status(summary: Dict[str, Any]):
 
 
 def render_experiment_launch():
-    st.caption("灰度仅验证技术稳定性；通过后衔接 A/B 测试（核心 / 护栏指标在 A/B 阶段检验）。")
+    st.caption("灰度监测技术指标 + 业务指标（业务指标仅做阈值比较，不做统计检验）；通过后衔接 A/B 测试。")
 
     if not _prerequisites_ok():
         st.warning("请先在 **指标配置** 保存核心指标，并在 **样本量计算器** 中保存 **决策指标参数**。")

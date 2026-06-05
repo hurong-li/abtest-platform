@@ -21,10 +21,6 @@ _CONFIGURED = False
 
 def configure_matplotlib_cjk() -> None:
     """为 matplotlib 选择可用中文字体，避免图例/轴标签显示为方框。"""
-    global _CONFIGURED
-    if _CONFIGURED:
-        return
-
     available = {font.name for font in font_manager.fontManager.ttflist}
     for name in _CJK_FONT_CANDIDATES:
         if name in available:
@@ -32,4 +28,3 @@ def configure_matplotlib_cjk() -> None:
             break
 
     rcParams["axes.unicode_minus"] = False
-    _CONFIGURED = True

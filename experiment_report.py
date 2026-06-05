@@ -14,11 +14,12 @@ from ab_stats import (
     planned_experiment_days,
 )
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import streamlit as st
 
-from metric_config import render_inference_method_map_help
-from rollout_simulation import change_type_detail_lines, change_type_reference_rows
+
+from rollout_simulation import change_type_detail_lines
 from plot_style import configure_matplotlib_cjk
 
 FINAL_DECISION_OPTIONS: List[Dict[str, str]] = [
@@ -111,7 +112,11 @@ def _resolve_metric_days(df: pd.DataFrame, experiment_days: int) -> pd.Series:
 
 
 def _normalize_metric_group(val: Any) -> Optional[str]:
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return None
     key = str(val).strip().lower()
+    if not key:
+        return None
     aliases = {
         "对照组": "对照组",
         "control": "对照组",
@@ -507,7 +512,7 @@ def _group_ci_from_analysis(analysis: Dict[str, Any]) -> Tuple[float, float, flo
     if n_c < 1 or n_t < 1:
         return None
     alpha = float(analysis.get("alpha", 0.05))
-    z = 1.959963984540054 if alpha == 0.05 else 1.96
+    z = stats.norm.ppf(1 - alpha / 2)
     p_c = float(analysis.get("control_value", 0.0)) / 100.0
     p_t = float(analysis.get("treatment_value", 0.0)) / 100.0
     se_c = (p_c * (1 - p_c) / n_c) ** 0.5
@@ -1084,9 +1089,6 @@ def render_statistical_test_flow_section(analyses: List[Dict[str, Any]]) -> None
         with st.container(border=True):
             _render_test_flow_card_body(item)
 
-    render_inference_method_map_help()
-
-
 def render_statistical_analysis_sections(analysis: Dict[str, Any]) -> None:
     """统计检验步骤：检验流程卡片（摘要表在报告导出页）。"""
     analyses = st.session_state.get("ab_core_metrics_analyses") or [analysis]
@@ -1094,6 +1096,73 @@ def render_statistical_analysis_sections(analysis: Dict[str, Any]) -> None:
         analyses = [{**analysis, "is_decision_metric": True}]
 
     render_statistical_test_flow_section(analyses)
+
+
+def _render_data_quality_section(analysis: Dict[str, Any], metric_df: pd.DataFrame) -> None:
+    """统计检验页开头：数据质量检查。"""
+    from data_quality import QualityReport, run_data_quality_check, render_quality_report
+
+    core = st.session_state.get("core_metric") or {}
+    core_type = core.get("type") or "比例类"
+    is_mean = core_type != "比例类"
+
+    sample = st.session_state.get("sample_result") or {}
+    n_per_group = sample.get("n")
+
+    st.markdown("##### 📋 数据质量检查")
+    report = run_data_quality_check(
+        metric_df,
+        metric_col="metric_value",
+        version_col="version" if "version" in metric_df.columns else "version",
+        is_mean_metric=is_mean,
+        expected_per_group=n_per_group,
+    )
+    render_quality_report(report)
+
+    # 阻断逻辑：红灯时阻止直接导出，强制提示
+    if report.blocked:
+        st.session_state._data_quality_blocked = True
+    else:
+        st.session_state.pop("_data_quality_blocked", None)
+
+    st.markdown("---")
+
+
+def _render_simpson_paradox_section(analysis: Dict[str, Any], metric_df: pd.DataFrame) -> None:
+    """统计检验页：辛普森悖论检测区块。"""
+    from simpson_paradox import run_simpson_paradox_check, render_simpson_paradox_section
+    from ab_inference import detect_inference_type, recommend_method
+
+    core = st.session_state.get("core_metric") or {}
+    core_type = core.get("type") or "比例类"
+    is_prop = core_type == "比例类"
+    metric_name = core.get("name") or analysis.get("metric_name") or "决策指标"
+
+    # 确定推断类型和检验方法
+    metric_col = "metric_value"
+    all_vals = metric_df[metric_col].dropna().values if metric_col in metric_df.columns else np.array([])
+    if len(all_vals) > 0:
+        eff_type, _ = detect_inference_type(all_vals, metric_name, core_type_hint=core_type)
+    else:
+        eff_type = "proportion" if is_prop else "continuous_normal"
+    eff_method = recommend_method(eff_type)
+
+    check = run_simpson_paradox_check(
+        metric_df,
+        metric_col=metric_col,
+        version_col="version" if "version" in metric_df.columns else "version",
+        is_proportion=is_prop,
+        inference_type=eff_type,
+        test_method=eff_method,
+    )
+
+    st.markdown("---")
+    st.markdown("##### 🔍 辛普森悖论检测")
+    st.caption(
+        "将数据按分组维度切分后逐组检验，检查各分组效应方向是否与整体一致。"
+        " 若存在方向反转，提示可能存在辛普森悖论。"
+    )
+    render_simpson_paradox_section(check, metric_name=metric_name)
 
 
 def render_statistical_analysis_page() -> bool:
@@ -1106,11 +1175,22 @@ def render_statistical_analysis_page() -> bool:
         )
         return False
 
+    # ---- 数据质量检查（在统计分析之前）----
+    metric_df = st.session_state.get("ab_metric_data")
+    if metric_df is not None and not metric_df.empty:
+        _render_data_quality_section(analysis, metric_df)
+
     st.caption(
         "本页展示各核心指标的统计检验流程与细节；"
         " **A/B 检验摘要表** 见 **报告导出**。"
     )
     render_statistical_analysis_sections(analysis)
+
+    # 辛普森悖论检测
+    metric_df = st.session_state.get("ab_metric_data")
+    if metric_df is not None and not metric_df.empty:
+        _render_simpson_paradox_section(analysis, metric_df)
+
     return True
 
 
@@ -1251,14 +1331,6 @@ def render_experiment_basic_info_section() -> None:
                 st.caption(f"  └ {definition} 案例：{example}")
     else:
         st.caption("改动类型未配置，请先在 **实验基础配置** 中填写。")
-
-    with st.expander("改动类型说明文档", expanded=False):
-        st.dataframe(
-            pd.DataFrame(change_type_reference_rows()),
-            use_container_width=True,
-            hide_index=True,
-        )
-
 
 def render_experiment_report_sections() -> bool:
     """渲染报告中的 A/B 结果与最终决策，返回是否有内容。"""

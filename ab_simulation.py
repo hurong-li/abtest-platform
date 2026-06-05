@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import math
 from dataclasses import dataclass, fields
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -12,6 +14,8 @@ import streamlit as st
 from scipy import stats
 
 from ab_inference import auto_inference_and_test, resolve_inference_settings
+from ab_transition import expand_seamless_ab_traffic
+from data_source import DataSource, resolve_data_source
 from guardrail_config import (
     default_rule_for_metric,
     enrich_guardrail_row,
@@ -27,6 +31,12 @@ from ab_stats import (
     planned_total_sample,
 )
 from experiment_report import analysis_result_to_dict, cache_north_star_trend_from_session, format_diff_ci_range
+
+
+def _deterministic_hash(key: str) -> int:
+    """使用 MD5 生成跨进程可复现的整数哈希（替代 Python 内置 hash）。"""
+    return int(hashlib.md5(key.encode("utf-8")).hexdigest()[:8], 16)
+
 
 VERSION_ALIASES = {
     "对照组": "对照组",
@@ -56,8 +66,8 @@ def _infer_core_metric_type(metric_name: str, decision_type: str) -> str:
 
 
 def _draw_user_binary(seed: int, uid: Any, metric_name: str, prob: float) -> int:
-    h = hash(f"{uid}|{metric_name}") & 0xFFFFFFFF
-    rng = np.random.default_rng(int(seed) + int(h))
+    h = _deterministic_hash(f"{uid}|{metric_name}")
+    rng = np.random.default_rng(int(seed) + h)
     return int(rng.random() < float(prob))
 
 
@@ -109,9 +119,6 @@ def _sync_ab_experiment_runtime(target_days: int) -> int:
         st.session_state.ab_experiment_status = "ready"
 
     current = int(st.session_state.get("ab_experiment_current_day") or 0)
-    if current > target_days:
-        st.session_state.ab_experiment_current_day = target_days
-        current = target_days
     return current
 
 
@@ -125,8 +132,10 @@ def _invalidate_experiment_decision() -> None:
         st.session_state.ab_experiment_status = "running"
     st.session_state.pop("ab_north_star_trend", None)
     st.session_state.pop("ab_analysis_completed", None)
+    st.session_state.pop("ab_analysis_result", None)
     st.session_state.pop("ab_core_metrics_analyses", None)
     st.session_state.pop("ab_inference_overrides", None)
+    st.session_state.pop("ab_analysis_error", None)
 
 
 def _current_ab_experiment(fallback: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -181,9 +190,7 @@ def _render_experiment_runtime_panel(
         st.success(
             f"已扩大流量至 **{int(expand_flash['control_pct'])}%/"
             f"{int(expand_flash['treatment_pct'])}%** · "
-            f"当前第 **{current}** 天 / 周期 **{target_days}** 天 · "
-            f"当前 **{traffic_label.replace('流量 ', '') if traffic_label else '—'}**。 "
-            "进实验样本与检验结果已重算。"
+            "状态已重置，请点击 **「推进一天」** 开始新流量下的实验。"
         )
 
     if not has_data and ensure_data is None:
@@ -212,13 +219,13 @@ def _render_experiment_runtime_panel(
             "推进一天",
             type="primary",
             key="ab_advance_one_day",
-            disabled=status == "completed" or current >= target_days or not can_start,
+            disabled=status == "completed" or not can_start,
         )
     with b2:
         auto_run = st.button(
             "自动运行至周期结束",
             key="ab_auto_run_period",
-            disabled=status == "completed" or current >= target_days or not can_start,
+            disabled=status == "completed" or not can_start,
         )
     with b3:
         finish = st.button(
@@ -316,7 +323,11 @@ class AbAnalysisResult:
 
 
 def _normalize_version(val: Any) -> Optional[str]:
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return None
     key = str(val).strip().lower()
+    if not key:
+        return None
     if key in VERSION_ALIASES:
         return VERSION_ALIASES[key]
     text = str(val).strip()
@@ -445,6 +456,16 @@ def _split_experiment_rows(split_rows: List[Dict[str, Any]]) -> List[Dict[str, A
     return out
 
 
+
+def _sample_rows(rows: List[Dict[str, Any]], n: int, seed: int, tag: str) -> List[Dict[str, Any]]:
+    """确定性随机抽样 n 行，不同 tag 使用不同 seed 偏移。"""
+    if len(rows) <= n:
+        return rows
+    offset = hash(tag) & 0xFFFF
+    rng = np.random.default_rng(int(seed) + offset)
+    indices = rng.choice(len(rows), size=n, replace=False)
+    return [rows[i] for i in sorted(indices)]
+
 def generate_metric_dataset(
     split_rows: List[Dict[str, Any]],
     *,
@@ -462,6 +483,18 @@ def generate_metric_dataset(
     exp_rows = _split_experiment_rows(split_rows)
     if not exp_rows:
         raise ValueError("分流结果中无对照组/实验组用户。")
+
+    # ---- 限制每组用户数 = 统计要求的样本量（不受流量比例影响） ----
+    sample = st.session_state.get("sample_result") or {}
+    n_per_group = sample.get("n")
+    if n_per_group:
+        n_pg = int(n_per_group)
+        ctrl_rows = [r for r in exp_rows if r["version"] == "对照组"]
+        treat_rows = [r for r in exp_rows if r["version"] == "实验组"]
+        # 随机抽样而非取前 n 个——否则不同流量下总是同一批用户
+        ctrl_rows = _sample_rows(ctrl_rows, n_pg, seed, "ctrl")
+        treat_rows = _sample_rows(treat_rows, n_pg, seed, "treat")
+        exp_rows = ctrl_rows + treat_rows
 
     ab_start_day = max(0, int(ab_start_day))
 
@@ -508,6 +541,7 @@ def generate_metric_dataset(
         key=lambda r: str(r.get("user_id") or r.get("unit_id") or ""),
     )
     n_exp = len(exp_rows)
+    decision_val = None  # 将在循环中赋值
     for rank, r in enumerate(exp_rows):
         grp = r["version"]
         uid = r.get("user_id") or r.get("unit_id")
@@ -530,10 +564,12 @@ def generate_metric_dataset(
                 if is_decision:
                     val = float(rng.normal(mu, std))
                 else:
-                    h = hash(f"{uid}|{name}") & 0xFFFFFFFF
-                    val = float(np.random.default_rng(int(seed) + int(h)).normal(mu, std))
+                    h = _deterministic_hash(f"{uid}|{name}") & 0xFFFFFFFF
+                    val = float(np.random.default_rng(int(seed) + h).normal(mu, std))
             col = "metric_value" if is_decision else core_metric_column(name)
             row[col] = val
+            if is_decision:
+                decision_val = val
         if north_star:
             row["north_star_value"] = _simulate_north_star_value(
                 rng,
@@ -541,6 +577,15 @@ def generate_metric_dataset(
                 is_treatment=(grp == "实验组" and in_ab_phase),
                 treatment_lift=float(treatment_lift),
             )
+        # CUPED：实验前指标 = 决策指标值 + 噪声（保证相关性）
+        if decision_val is not None:
+            if core_type == "比例类":
+                if rng.random() < 0.7:
+                    row["pre_metric_value"] = int(decision_val)
+                else:
+                    row["pre_metric_value"] = int(rng.random() < base)
+            else:
+                row["pre_metric_value"] = float(decision_val + rng.normal(0, std * 0.15))
         records.append(row)
 
     return pd.DataFrame(records)
@@ -711,26 +756,145 @@ def _expand_traffic_and_simulate(
     core_type: str,
     seed: int,
 ) -> Dict[str, Any]:
+    """扩量：保留老用户数据，从 holdout 追加新用户。"""
+    # ---- 扩量前快照 ----
+    _snapshot_expansion_result(ab_experiment)
+
+    # 保存老用户的组别和指标值
+    old_df = st.session_state.get("ab_metric_data")
+    old_split = ab_experiment.get("split_result", {}).get("rows", [])
+    old_user_version = {
+        str(r.get("user_id", r.get("unit_id", ""))): r.get("version", "")
+        for r in old_split
+        if r.get("version") in ("对照组", "实验组")
+    }
+
+    # 新流量 split
     updated = expand_seamless_ab_traffic(
         ab_experiment,
         treatment_pct=float(target),
         control_pct=float(target),
     )
-    split_rows = updated["split_result"]["rows"]
-    _run_full_simulation(
-        split_rows,
-        core=core,
-        core_type=core_type,
-        seed=seed,
-        guard_names=st.session_state.get("guardrail_metrics_list") or [],
-        traffic_pct=target,
+    new_split_rows = updated["split_result"]["rows"]
+    for r in new_split_rows:
+        uid = str(r.get("user_id", r.get("unit_id", "")))
+        old_ver = old_user_version.get(uid)
+        if old_ver:
+            r["version"] = old_ver
+            r["ab_role"] = old_ver
+            r["in_experiment"] = old_ver in ("对照组", "实验组")
+    updated["split_result"]["rows"] = new_split_rows
+    updated["split_result"]["in_experiment_only"] = [
+        r for r in new_split_rows if r.get("in_experiment")
+    ]
+
+    # 按新流量生成完整数据
+    new_full_df = _generate_simulated_metric_data(
+        new_split_rows, core=core, core_type=core_type, seed=seed,
     )
+    sample = st.session_state.get("sample_result") or {}
+    target_days, _ = planned_experiment_days(sample)
+    new_full_df = _ensure_experiment_day_column(new_full_df, target_days, reassign=True)
+
+    # 保留历史数据：老用户保持原值，仅追加新用户
+    n_per_group = sample.get("n")
+    if old_df is not None and not old_df.empty:
+        id_col = "user_id" if "user_id" in old_df.columns else "unit_id"
+        old_users = set(old_df[id_col].astype(str).unique())
+        new_only = new_full_df[~new_full_df[id_col].astype(str).isin(old_users)]
+        combined = pd.concat([old_df, new_only], ignore_index=True)
+        # 截断到每组 n_per_group（统计要求的样本量），随机抽样
+        if n_per_group:
+            n_pg = int(n_per_group)
+            import numpy as np
+            ctrl_mask = combined["version"].apply(lambda v: "对照组" in str(v))
+            treat_mask = combined["version"].apply(lambda v: "实验组" in str(v))
+            ctrl_all = combined[ctrl_mask]
+            treat_all = combined[treat_mask]
+            rng = np.random.default_rng(seed)
+            if len(ctrl_all) > n_pg:
+                ctrl_all = ctrl_all.iloc[sorted(rng.choice(len(ctrl_all), n_pg, replace=False))]
+            if len(treat_all) > n_pg:
+                treat_all = treat_all.iloc[sorted(rng.choice(len(treat_all), n_pg, replace=False))]
+            combined = pd.concat([ctrl_all, treat_all], ignore_index=True)
+        metric_df = combined
+    else:
+        metric_df = new_full_df
+
+    st.session_state.ab_metric_data = _ensure_experiment_day_column(
+        metric_df, target_days, reassign=False if old_df is not None and not old_df.empty else True
+    )
+    _invalidate_experiment_decision()
+    st.session_state.pop("ab_decision", None)
+    st.session_state.pop("ab_full_rollout", None)
+
+    # 护栏
+    guard_names = st.session_state.get("guardrail_metrics_list") or []
+    if guard_names:
+        st.session_state.ab_guardrail_summaries = generate_guardrail_summaries(
+            new_split_rows, guard_names, seed=seed, traffic_pct=target,
+        )
+
+    # 状态清零：从第 0 天重新开始
+    st.session_state.ab_experiment_current_day = 0
+    st.session_state.ab_experiment_status = "ready"
+    st.session_state.pop("ab_analysis_result", None)
+    st.session_state.pop("ab_analysis_completed", None)
     st.session_state.ab_experiment = updated
     st.session_state.ab_traffic_expand_flash = {
         "treatment_pct": float(target),
         "control_pct": float(target),
     }
     return updated
+
+
+def _snapshot_expansion_result(ab_experiment: Dict[str, Any]) -> None:
+    """扩量前保存当前流量下的分析结果到历史记录。"""
+    result = st.session_state.get("ab_analysis_result")
+    if not result:
+        return
+    plan = ab_experiment.get("traffic_plan", {})
+    ctrl = int(round(float(plan.get("control_pct", 0))))
+    treat = int(round(float(plan.get("treatment_pct", 0))))
+    current = int(st.session_state.get("ab_experiment_current_day") or 0)
+    # 使用实际显示的天数（已按流量调整），而非原始存储值
+    target = int(st.session_state.get("ab_experiment_target_days") or 0)
+    if target <= 0:
+        target, _ = planned_experiment_days(st.session_state.get("sample_result"))
+
+    history = list(st.session_state.get("ab_expansion_history") or [])
+    history.append({
+        "traffic_label": f"{ctrl}% vs {treat}%",
+        "days_completed": current,
+        "target_days": target,
+        "p_value": result.get("p_value"),
+        "significant": result.get("significant"),
+        "abs_diff": result.get("abs_diff"),
+        "rel_diff_pct": result.get("rel_diff_pct"),
+        "metric_name": result.get("metric_name", "决策指标"),
+    })
+    st.session_state.ab_expansion_history = history
+
+
+def _render_expansion_history() -> None:
+    """渲染扩量历史记录。"""
+    history = st.session_state.get("ab_expansion_history") or []
+    if not history:
+        return
+    with st.expander(f"📊 扩量记录（{len(history)} 次）", expanded=True):
+        for i, h in enumerate(history):
+            sig = "✅ 显著" if h.get("significant") else "❌ 不显著"
+            diff = h.get("abs_diff")
+            rel = h.get("rel_diff_pct")
+            diff_str = f"{diff:+.4f}" if isinstance(diff, (int, float)) else str(diff)
+            rel_str = f"{rel:+.2f}%" if isinstance(rel, (int, float)) else str(rel)
+            st.caption(
+                f"{'🔵' if i == len(history) - 1 else '⚪'} "
+                f"**{h['traffic_label']}** · {h['days_completed']}/{h['target_days']} 天 · "
+                f"p={h.get('p_value', '—')} · 效应 {diff_str} ({rel_str}) · {sig}"
+            )
+
+
 
 
 def _merge_upload_with_split(df: pd.DataFrame, split_rows: List[Dict[str, Any]], id_col: str) -> pd.DataFrame:
@@ -744,10 +908,116 @@ def _merge_upload_with_split(df: pd.DataFrame, split_rows: List[Dict[str, Any]],
     return merged
 
 
+
+def _render_robustness_check(result: AbAnalysisResult) -> None:
+    """Bootstrap 稳健性检查：对比参数检验与 Bootstrap 结论。"""
+    from ab_inference import check_robustness
+    metric_df = st.session_state.get("ab_metric_data")
+    if metric_df is None or metric_df.empty:
+        return
+    version_col = "version" if "version" in metric_df.columns else None
+    metric_col = "metric_value" if "metric_value" in metric_df.columns else None
+    if not version_col or not metric_col:
+        return
+    ctrl = metric_df[metric_df[version_col].apply(
+        lambda v: "对照组" in str(v)
+    )][metric_col].dropna().values
+    treat = metric_df[metric_df[version_col].apply(
+        lambda v: "实验组" in str(v)
+    )][metric_col].dropna().values
+    if len(ctrl) < 5 or len(treat) < 5:
+        return
+
+    # 构造 InferenceResult 供 check_robustness 使用
+    from ab_inference import InferenceResult
+    primary = InferenceResult(
+        p_value=result.p_value,
+        control_value=result.control_value,
+        treatment_value=result.treatment_value,
+        ci_low=result.ci_low,
+        ci_high=result.ci_high,
+        is_proportion=result.metric_type == "比例类",
+        inference_type=result.inference_type or "",
+        inference_type_label=result.inference_type_label or "",
+        test_method=result.test_method or "",
+        test_method_label=result.test_method_label or "",
+        recommended_method=result.recommended_method or "",
+        recommended_method_label=result.recommended_method_label or "",
+        detection_summary=result.detection_summary or "",
+        control_ci_low=result.control_ci_low,
+        control_ci_high=result.control_ci_high,
+        treatment_ci_low=result.treatment_ci_low,
+        treatment_ci_high=result.treatment_ci_high,
+    )
+    status, msg = check_robustness(ctrl, treat, primary)
+    if status == "通过":
+        st.caption(f"🟢 稳健性检查：{msg}")
+    else:
+        st.warning(f"🟡 稳健性检查：{msg}")
+
+
+
+
+def _render_cuped_result(result: AbAnalysisResult) -> None:
+    """CUPED 方差缩减结果展示。"""
+    from ab_inference import cuped_adjust, cuped_equivalent_sample, _welch_t, _proportion_z_test
+    metric_df = st.session_state.get("ab_metric_data")
+    if metric_df is None or metric_df.empty:
+        return
+    if "pre_metric_value" not in metric_df.columns:
+        return
+    # CUPED 仅对连续指标有效；比例类（0/1）协方差太小，跳过
+    if result.metric_type == "比例类":
+        return
+    version_col = "version" if "version" in metric_df.columns else None
+    if not version_col:
+        return
+
+    ctrl_mask = metric_df[version_col].apply(lambda v: "对照组" in str(v))
+    treat_mask = metric_df[version_col].apply(lambda v: "实验组" in str(v))
+    ctrl_y = metric_df.loc[ctrl_mask, "metric_value"].dropna().values
+    treat_y = metric_df.loc[treat_mask, "metric_value"].dropna().values
+    ctrl_pre = metric_df.loc[ctrl_mask, "pre_metric_value"].dropna().values
+    treat_pre = metric_df.loc[treat_mask, "pre_metric_value"].dropna().values
+
+    min_len = min(len(ctrl_y), len(ctrl_pre))
+    ctrl_y, ctrl_pre = ctrl_y[:min_len], ctrl_pre[:min_len]
+    min_len = min(len(treat_y), len(treat_pre))
+    treat_y, treat_pre = treat_y[:min_len], treat_pre[:min_len]
+    if min_len < 10:
+        return
+
+    ctrl_adj, treat_adj, reduction = cuped_adjust(ctrl_y, treat_y, ctrl_pre, treat_pre)
+
+    is_prop = result.metric_type == "比例类"
+    # CUPED 调整后的值是连续型，统一用 Welch's t
+    p_c, vc, vt, ci_lo, ci_hi = _welch_t(ctrl_adj, treat_adj, result.alpha)
+
+    eq_n = cuped_equivalent_sample(len(ctrl_y), reduction)
+    diff_unit = " pp" if is_prop else ""
+
+    st.markdown("---")
+    st.caption(f"**CUPED 调整后**（方差缩减 {reduction:.0f}%）")
+    c1, c2, c3 = st.columns(3)
+    # 调整后的值是连续型，展示差值而非原始尺度
+    c1.metric("调整后差值", f"{float(np.mean(treat_adj) - np.mean(ctrl_adj)):+.4f}")
+    c2.metric("p 值", f"{p_c:.4f}")
+    c3.metric("方差缩减", f"{reduction:.0f}%")
+    ci_col, _ = st.columns([2, 3])
+    ci_col.metric("95% CI（差值）", f"[{ci_lo:+.4f} ~ {ci_hi:+.4f}]")
+    st.caption(
+        f"💡 等效样本量约 {eq_n:,} 人/组（实际 {len(ctrl_y):,} 人，精度相当于多了 {eq_n - len(ctrl_y):,} 人）"
+    )
+
+
+
 def _render_analysis_results(result: AbAnalysisResult):
     is_prop = result.metric_type == "比例类"
     unit = "%" if is_prop else ""
     diff_unit = " pp" if is_prop else ""
+
+    if "ab_cuped_enabled" not in st.session_state:
+        st.session_state.ab_cuped_enabled = True
 
     c1, c2, c3 = st.columns(3)
     c1.metric(f"对照组 · {result.metric_name}", f"{result.control_value:.2f}{unit}")
@@ -771,6 +1041,18 @@ def _render_analysis_results(result: AbAnalysisResult):
         st.success(f"**结论：** {result.conclusion}")
     else:
         st.info(f"**结论：** {result.conclusion}")
+
+    # CUPED 方差缩减（在稳健性检查之前）
+    if st.session_state.get("ab_cuped_enabled", True):
+        _render_cuped_result(result)
+
+    # 稳健性检查
+    _render_robustness_check(result)
+
+    # 扩量记录（仅在第一个指标下方显示一次）
+    if not st.session_state.get("_expansion_history_shown"):
+        _render_expansion_history()
+        st.session_state._expansion_history_shown = True
 
     fig, ax = plt.subplots(figsize=(7, 4))
     vals = [result.control_value, result.treatment_value]
@@ -867,6 +1149,7 @@ def _compute_ab_cumulative_analysis(
             all_analyses.insert(0, primary)
     except ValueError as exc:
         st.session_state.pop("ab_analysis_completed", None)
+        st.session_state.pop("ab_analysis_result", None)
         st.session_state.ab_analysis_error = str(exc)
         return False
 
@@ -887,6 +1170,7 @@ def _render_ab_analysis_section(
     sample: Dict[str, Any],
     core_name: str,
     data_source: str,
+    supports_guardrails: bool = False,
     split_rows: List[Dict[str, Any]],
 ) -> None:
     """渲染检验结果与护栏指标（需先调用 _compute_ab_cumulative_analysis）。"""
@@ -941,14 +1225,36 @@ def _render_ab_analysis_section(
     )
 
     result_dict = st.session_state.get("ab_analysis_result") or {}
-    st.caption(
-        "统计检验方法来自 **指标配置**；详细流程见 **统计检验** 步骤。"
+    if not result_dict:
+        st.warning("暂无分析结果，请推进实验天数后重新分析。")
+        return
+    cq_cap, cq_cb = st.columns([5, 1])
+    with cq_cap:
+        st.caption(
+            "统计检验方法来自 **指标配置**；详细流程见 **统计检验** 步骤。"
+        )
+    with cq_cb:
+        cuped_on = st.checkbox(
+            "CUPED", value=st.session_state.get("ab_cuped_enabled", True),
+            key="ab_cuped_toggle",
+            help="方差缩减（仅连续指标有效；比例类自动跳过）"
+        )
+        st.session_state.ab_cuped_enabled = cuped_on
+    st.warning(
+        "⚠️ **偷看提醒**：逐日检查 p 值会膨胀假阳性风险。"
+        "本页中间结果仅供观察趋势，请以点击 **「结束实验开始决策」** 后的最终结论为准。",
+        icon="👁",
     )
     field_names = {item.name for item in fields(AbAnalysisResult)}
-    _render_analysis_results(AbAnalysisResult(**{k: result_dict[k] for k in field_names if k in result_dict}))
+    available = {k: result_dict[k] for k in field_names if k in result_dict}
+    if len(available) < len(field_names):
+        missing = field_names - set(available.keys())
+        st.warning(f"分析结果不完整（缺少字段：{', '.join(sorted(missing))}），请重新运行分析。")
+        return
+    _render_analysis_results(AbAnalysisResult(**available))
 
     guards = st.session_state.get("guardrail_metrics_list") or []
-    if guards and data_source == "生成模拟数据":
+    if guards and supports_guardrails:
         st.markdown("##### 护栏指标（模拟）")
         traffic_pct = _traffic_pct_from_experiment(ab_experiment)
         guard_rows = st.session_state.get("ab_guardrail_summaries")
@@ -1038,7 +1344,9 @@ def _render_seamless_traffic_controls(
     control_pct = int(round(float(plan.get("control_pct", 20))))
     current = max(treatment_pct, control_pct)
 
-    st.caption("扩大流量后将按当前随机种子重新生成明细，并重算下方检验结果。")
+    st.caption(
+        "扩大流量后：老用户数据保持不变，仅追加新用户；预期样本量同步缩放。"
+    )
     btn_cols = st.columns(3)
     for col, target in zip(btn_cols, (30, 40, 50)):
         with col:
@@ -1062,6 +1370,7 @@ def _render_seamless_traffic_controls(
 
 
 def render_ab_experiment_simulation(ab_experiment: Dict[str, Any]):
+    st.session_state.pop("_expansion_history_shown", None)
     ab_experiment = _current_ab_experiment(ab_experiment)
     mode_label = ab_experiment.get("mode_label", ab_experiment.get("mode"))
     plan = ab_experiment.get("traffic_plan", {})
@@ -1087,115 +1396,67 @@ def render_ab_experiment_simulation(ab_experiment: Dict[str, Any]):
 
     target_days, period_configured = planned_experiment_days(sample)
 
+    # ---- 按实际流量占比调整实验天数 ----
+    plan = ab_experiment.get("traffic_plan", {})
+    actual_fraction = max(1, int(round(float(plan.get("treatment_pct", 50)) + float(plan.get("control_pct", 50)))))
+    daily_traffic = float(sample.get("daily_traffic", 0) or 0)
+    if daily_traffic <= 0:
+        # 回退：从输入框或历史流量统计读取
+        hist = st.session_state.get("traffic_history_stats") or {}
+        daily_traffic = float(hist.get("mean_daily", 0) or 0)
+    if daily_traffic <= 0:
+        # 最终回退：从文本框 widget 读取
+        raw = st.session_state.get("daily_traffic_input", "")
+        try:
+            daily_traffic = float(str(raw).strip())
+        except (ValueError, TypeError):
+            daily_traffic = 0.0
+    if period_configured and daily_traffic > 0 and actual_fraction < 100:
+        total_sample = int(sample.get("total_sample", 0) or 0)
+        if total_sample > 0:
+            effective_daily = daily_traffic * actual_fraction / 100.0
+            adjusted = max(7, math.ceil(total_sample / effective_daily))
+            if adjusted != target_days:
+                st.caption(
+                    f"统计要求每组 {sample.get('n', '—')} 人（共 {total_sample} 人）；"
+                    f"全站日活 {daily_traffic:.0f} × 实验流量 {actual_fraction}% = 每日 {effective_daily:.0f} 人进实验；"
+                    f"需要 {adjusted} 天。"
+                )
+                target_days = adjusted
+
     st.markdown("##### 数据来源")
     st.caption(
         f"决策指标：**{core_name}**（{core_type}）· 配置种子或上传 CSV 后，"
         "在 **实验运行** 中推进天数；检验结果随累计样本自动更新。"
     )
 
-    data_source = st.radio(
+    ds: DataSource = resolve_data_source()
+
+    north_name = st.session_state.get("north_star") or sample.get("north_star") or ""
+
+    st.radio(
         "数据来源",
         ["生成模拟数据", "上传 CSV"],
         horizontal=True,
         key="ab_sim_data_source",
+        index=0 if ds.label() == "生成模拟数据" else 1,
     )
 
-    metric_df: Optional[pd.DataFrame] = None
+    ds.render_controls(
+        split_rows=split_rows,
+        core=core,
+        core_name=core_name,
+        core_type=core_type,
+        north_name=north_name,
+        target_days=target_days,
+        ab_experiment=ab_experiment,
+    )
 
-    if data_source == "上传 CSV":
-        north_name = st.session_state.get("north_star") or (st.session_state.get("sample_result") or {}).get("north_star") or ""
-        st.markdown(
-            "CSV 需含 **user_id**（或与分流一致的 ID 列）、**metric_value**（决策指标；"
-            "比例类为 0/1）。"
-            + (f"可选 **{north_name}** 或 **north_star_value**（北极星指标）。" if north_name else "")
-            + " 可选 **date** / **day**（按日趋势）。可含 **version** 列。"
-        )
-        uploaded = st.file_uploader("上传实验数据 CSV", type=["csv"], key="ab_sim_csv")
-        if uploaded is not None:
-            raw = pd.read_csv(uploaded)
-            id_col = "user_id" if "user_id" in raw.columns else ("unit_id" if "unit_id" in raw.columns else None)
-            metric_col = None
-            for cand in [core_name, "metric_value", "metric", "value", "converted"]:
-                if cand in raw.columns:
-                    metric_col = cand
-                    break
-            north_col = None
-            for cand in [north_name, "north_star_value", "north_star"]:
-                if cand and cand in raw.columns:
-                    north_col = cand
-                    break
-            if id_col is None:
-                st.error("CSV 需包含 **user_id** 或 **unit_id** 列。")
-                return
-            if metric_col is None:
-                st.error(f"CSV 需包含指标列（如 **metric_value** 或 **{core_name}**）。")
-                return
-            rename_map = {metric_col: "metric_value"}
-            if north_col:
-                rename_map[north_col] = "north_star_value"
-            prepared = raw.rename(columns=rename_map)
-            if "version" in prepared.columns:
-                metric_df = prepared
-            else:
-                metric_df = _merge_upload_with_split(prepared, split_rows, id_col)
-            st.session_state.ab_metric_data = _ensure_experiment_day_column(
-                metric_df, target_days
-            )
-            _invalidate_experiment_decision()
-            st.dataframe(metric_df.head(15), use_container_width=True, hide_index=True)
-    else:
-        seed = st.number_input("随机种子（可复现）", min_value=0, max_value=99999, value=42, step=1, key="ab_sim_seed")
-        sim_seed = int(seed)
-        if st.session_state.get("ab_metric_data") is not None:
-            if st.button("重新生成模拟数据", key="ab_sim_regenerate"):
-                try:
-                    _run_full_simulation(
-                        split_rows,
-                        core=core,
-                        core_type=core_type,
-                        seed=sim_seed,
-                        guard_names=st.session_state.get("guardrail_metrics_list") or [],
-                        traffic_pct=_traffic_pct_from_experiment(ab_experiment),
-                    )
-                    st.session_state.ab_experiment_current_day = 0
-                    st.session_state.ab_experiment_status = "ready"
-                    st.rerun()
-                except ValueError as e:
-                    st.error(str(e))
-            metric_df = st.session_state.ab_metric_data
-            with st.expander("模拟明细预览", expanded=False):
-                st.caption(
-                    "修改随机种子后点击「重新生成模拟数据」可重跑；推进实验天不会逐日重抽，"
-                    " 仅按 **experiment_day** 累计纳入样本。"
-                    " 预览前几行常集中在第 1 天属正常。"
-                )
-                preview = metric_df.head(15)
-                if "experiment_day" in metric_df.columns:
-                    preview = metric_df.sort_values("experiment_day").head(15)
-                st.dataframe(preview, use_container_width=True, hide_index=True)
-
-    metric_df = st.session_state.get("ab_metric_data")
+    metric_df = ds.get_data()
     has_data = metric_df is not None and not metric_df.empty
     current_day = _sync_ab_experiment_runtime(target_days)
 
-    def _ensure_simulated_metric_data() -> bool:
-        if st.session_state.get("ab_metric_data") is not None:
-            return True
-        try:
-            _run_full_simulation(
-                split_rows,
-                core=core,
-                core_type=core_type,
-                seed=int(st.session_state.get("ab_sim_seed", 42)),
-                guard_names=st.session_state.get("guardrail_metrics_list") or [],
-                traffic_pct=_traffic_pct_from_experiment(ab_experiment),
-            )
-            return True
-        except ValueError as e:
-            st.error(str(e))
-            return False
-
-    ensure_data = _ensure_simulated_metric_data if data_source == "生成模拟数据" else None
+    ensure_data = ds.ensure_data if ds.supports_lazy_init else None
 
     analysis_ok = False
     if has_data and current_day > 0:
@@ -1209,7 +1470,7 @@ def render_ab_experiment_simulation(ab_experiment: Dict[str, Any]):
             core_name=core_name,
             alpha=alpha,
             split_rows=split_rows,
-            data_source=data_source,
+            data_source=ds.label(),
         )
 
     can_finish = bool(has_data and current_day >= target_days and analysis_ok)
@@ -1224,7 +1485,7 @@ def render_ab_experiment_simulation(ab_experiment: Dict[str, Any]):
 
     if (
         ab_experiment.get("mode") == "seamless"
-        and data_source == "生成模拟数据"
+        and ds.supports_traffic_expansion
     ):
         st.markdown("##### 扩大流量")
         _render_seamless_traffic_controls(
@@ -1242,11 +1503,12 @@ def render_ab_experiment_simulation(ab_experiment: Dict[str, Any]):
             ab_experiment=ab_experiment,
             sample=sample,
             core_name=core_name,
-            data_source=data_source,
+            data_source=ds.label(),
+            supports_guardrails=ds.supports_guardrails,
             split_rows=split_rows,
         )
 
-    if not has_data and data_source == "上传 CSV":
+    if not has_data and ds.label() == "上传 CSV":
         st.info("请先 **上传 CSV**，再推进实验天数。")
     elif not has_data:
         st.info("请配置随机种子后点击 **「推进一天」** 开始实验。")

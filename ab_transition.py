@@ -360,6 +360,7 @@ def reset_ab_transition_choice():
     st.session_state.pop("ab_decision", None)
     st.session_state.pop("ab_full_rollout", None)
     st.session_state.pop("ab_guardrail_summaries", None)
+    st.session_state.pop("ab_analysis_error", None)
     cfg = st.session_state.get("experiment_launch_config") or {}
     cfg.pop("ab_transition_mode", None)
     cfg.pop("ab_experiment_ready", None)

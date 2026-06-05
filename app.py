@@ -1,5 +1,7 @@
 import csv
+import datetime
 import io
+import json
 import math
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -10,6 +12,8 @@ import streamlit as st
 import streamlit.components.v1 as components
 from scipy import stats
 
+from ab_inference import AUTO_INFERENCE_SETTING, INFERENCE_METHOD_MAP, method_label, recommend_method
+from guardrail_config import format_acceptable_range
 from ab_stats import (
     analyze_traffic_history_csv,
     calc_experiment_duration,
@@ -38,7 +42,6 @@ from rollout_simulation import (
 from metric_config import (
     render_decision_metric_params,
     render_metric_config,
-    render_metrics_summary,
     get_metrics_step_status,
     request_metrics_safe_navigation,
 )
@@ -69,6 +72,23 @@ if "page" not in st.session_state:
     st.session_state.page = "welcome"
 if "welcome_panel_open" not in st.session_state:
     st.session_state.welcome_panel_open = True
+
+# ---- 自动恢复上次保存的实验 ----
+if st.session_state.page == "welcome" and not st.session_state.get("_auto_load_checked"):
+    st.session_state._auto_load_checked = True
+    try:
+        from persistence import list_experiments, load_experiment
+        exps = list_experiments()
+        if exps:
+            latest = exps[0]
+            load_experiment(latest["id"])
+            st.session_state.page = "app"
+            st.session_state._auto_loaded = latest["name"]
+            # 防止触发"未保存修改"弹窗
+            st.session_state.pop("_metric_widgets_synced", None)
+            st.session_state.pop("metrics_nav_pending", None)
+    except Exception:
+        pass
 
 WORKFLOW_GROUPS: List[Tuple[str, str, List[Tuple[str, str]]]] = [
     (
@@ -235,7 +255,15 @@ def assignments_to_csv(rows: List[dict]) -> str:
     return buf.getvalue()
 
 
+
+def _show_auto_load_notification():
+    name = st.session_state.pop("_auto_loaded", None)
+    if name:
+        st.toast(f"📂 已自动加载上次实验：{name}", icon="💾")
+
+
 def render_author_header():
+    _show_auto_load_notification()
     _, author_col = st.columns([5, 1])
     with author_col:
         st.markdown(f"开发者 · **{AUTHOR_PEN_NAME}**")
@@ -484,6 +512,53 @@ def render_experiment_basic_config():
     st.session_state.experiment_basic_treatment_configs = treatment_configs
 
 
+def _resolve_effective_inference_type(metric_name: str, stored_type: Any) -> str:
+    """解析实际生效的推断类型 key；auto 时按指标名推测。"""
+    if stored_type and stored_type != AUTO_INFERENCE_SETTING and stored_type in INFERENCE_METHOD_MAP:
+        return stored_type
+    name = str(metric_name or "")
+    if "率" in name:
+        return "proportion"
+    return "continuous_normal"
+
+
+def _render_metrics_config_readout() -> None:
+    """只读展示已保存的指标配置摘要（北极星 / 核心 / 护栏）。"""
+    north = st.session_state.get("north_star")
+    core_list = st.session_state.get("core_metrics_list") or []
+    guard_list = st.session_state.get("guardrail_metrics_list") or []
+    inf_cfg = st.session_state.get("core_metric_inference_config") or {}
+    gr_rules = st.session_state.get("guardrail_rules") or {}
+
+    if not north and not core_list and not guard_list:
+        return
+
+    st.markdown("##### 当前指标配置（已保存）")
+
+    if north:
+        st.markdown(f"**北极星指标**  \n&nbsp;&nbsp;• {north}")
+
+    if core_list:
+        st.markdown(f"**核心指标 ({len(core_list)})**")
+        for name in core_list:
+            cfg = inf_cfg.get(name, {})
+            inf_type = _resolve_effective_inference_type(name, cfg.get("inference_type"))
+            stored_method = cfg.get("test_method")
+            if stored_method and stored_method != AUTO_INFERENCE_SETTING and stored_method in INFERENCE_METHOD_MAP.get(inf_type, {}).get("methods", {}):
+                test_m = stored_method
+            else:
+                test_m = recommend_method(inf_type)
+            type_label = INFERENCE_METHOD_MAP.get(inf_type, {}).get("label", inf_type)
+            method_label_text = method_label(inf_type, test_m)
+            st.markdown(f"&nbsp;&nbsp;• {name} &nbsp;({type_label}，{method_label_text})")
+
+    if guard_list:
+        st.markdown(f"**护栏指标 ({len(guard_list)})**")
+        for name in guard_list:
+            rule = gr_rules.get(name, {})
+            st.markdown(f"&nbsp;&nbsp;• {name} &nbsp;({format_acceptable_range(rule)}，{rule.get('bound_type', '双边')})")
+
+
 def render_sample_calculator():
     st.caption("基于「指标配置」中的决策核心指标参数，计算样本量与实验周期。")
 
@@ -491,7 +566,6 @@ def render_sample_calculator():
         st.warning("请先在 **「指标配置」** 环节选择核心指标并保存。")
         return
 
-    render_metrics_summary()
     render_decision_metric_params()
 
     core = st.session_state.get("core_metric")
@@ -575,6 +649,7 @@ def render_sample_calculator():
 
         daily_traffic: Optional[float] = None
 
+        st.caption("实验流量占比：对照组% + 实验组%（例如 20% vs 20% 则为 40%）")
         if traffic_source == "手动输入预估流量":
             daily_traffic_str = st.text_input(
                 "预估平均每天流量",
@@ -586,6 +661,12 @@ def render_sample_calculator():
                     daily_traffic = float(daily_traffic_str.strip())
                     if daily_traffic <= 0:
                         daily_traffic = None
+                    else:
+                        # 同步到 sample_result，供后续流量调整使用
+                        sr = st.session_state.get("sample_result") or {}
+                        if sr:
+                            sr["daily_traffic"] = daily_traffic
+                            st.session_state.sample_result = sr
                 except ValueError:
                     daily_traffic = None
         else:
@@ -674,6 +755,8 @@ def render_sample_calculator():
                 sample = dict(st.session_state.get("sample_result") or {})
                 sample["experiment_days"] = experiment_days
                 sample["raw_experiment_days"] = raw_days
+                sample["daily_traffic"] = daily_traffic
+
                 sample["total_sample"] = total_sample
                 st.session_state.sample_result = sample
                 ceil_raw = math.ceil(raw_days)
@@ -1135,7 +1218,10 @@ def render_traffic_splitting():
         )
     )
     if can_show_split:
-        rows = split_result["rows"]
+        rows = split_result.get("rows", [])
+        if not rows:
+            st.warning("分流结果为空，请先执行随机分流。")
+            return
         df_out = pd.DataFrame(rows)
 
         st.markdown("##### 分流结果")
@@ -1170,48 +1256,52 @@ def render_traffic_splitting():
             st.caption(f"仅展示前 100 行，共 {len(rows):,} 行。")
 
         st.markdown("##### 各版本人数 vs 预设比例")
-        counts = df_out["version"].value_counts().reindex(split_result["labels"], fill_value=0)
-        total_n = len(df_out)
-        ccols = st.columns(len(counts))
-        for col, (name, cnt) in zip(ccols, counts.items()):
-            actual_pct = cnt / total_n * 100 if total_n else 0
-            target = 0.0
-            if name in split_result.get("labels", []):
-                idx = split_result["labels"].index(name)
-                if idx < len(ratios_cfg):
-                    target = ratios_cfg[idx]
-            col.markdown(
-                version_metric_html(
-                    name,
-                    f"{int(cnt):,}",
-                    f"实际 {actual_pct:.1f}% / 预设 {target:.0f}%",
-                ),
-                unsafe_allow_html=True,
+        if "version" not in df_out.columns:
+            st.warning("分流结果数据异常，请重新执行随机分流。")
+        else:
+            counts = df_out["version"].value_counts().reindex(split_result["labels"], fill_value=0)
+            total_n = len(df_out)
+            ccols = st.columns(len(counts))
+            for col, (name, cnt) in zip(ccols, counts.items()):
+                actual_pct = cnt / total_n * 100 if total_n else 0
+                target = 0.0
+                if name in split_result.get("labels", []):
+                    idx = split_result["labels"].index(name)
+                    if idx < len(ratios_cfg):
+                        target = ratios_cfg[idx]
+                col.markdown(
+                    version_metric_html(
+                        name,
+                        f"{int(cnt):,}",
+                        f"实际 {actual_pct:.1f}% / 预设 {target:.0f}%",
+                    ),
+                    unsafe_allow_html=True,
+                )
+
+            if "stratum" in df_out.columns:
+                st.markdown("##### 分层 × 版本 交叉表")
+                cross = pd.crosstab(df_out["stratum"], df_out["version"])
+                st.dataframe(cross, use_container_width=True)
+
+            fig, ax = plt.subplots(figsize=(8, 4))
+            bar_colors = [version_visual(str(name))["bar"] for name in counts.index]
+            counts.plot(kind="bar", ax=ax, color=bar_colors, edgecolor="white")
+            ax.set_xlabel("版本")
+            ax.set_ylabel("用户数")
+            ax.set_title("分流后各版本样本量")
+            ax.grid(True, axis="y", alpha=0.3)
+            fig.tight_layout()
+            st.pyplot(fig)
+            plt.close(fig)
+
+        if len(rows) > 0:
+            st.download_button(
+                "下载分流结果 CSV",
+                data=assignments_to_csv(rows).encode("utf-8-sig"),
+                file_name="ab_split_assignments.csv",
+                mime="text/csv",
+                key="download_split_csv",
             )
-
-        if "stratum" in df_out.columns:
-            st.markdown("##### 分层 × 版本 交叉表")
-            cross = pd.crosstab(df_out["stratum"], df_out["version"])
-            st.dataframe(cross, use_container_width=True)
-
-        fig, ax = plt.subplots(figsize=(8, 4))
-        bar_colors = [version_visual(str(name))["bar"] for name in counts.index]
-        counts.plot(kind="bar", ax=ax, color=bar_colors, edgecolor="white")
-        ax.set_xlabel("版本")
-        ax.set_ylabel("用户数")
-        ax.set_title("分流后各版本样本量")
-        ax.grid(True, axis="y", alpha=0.3)
-        fig.tight_layout()
-        st.pyplot(fig)
-        plt.close(fig)
-
-        st.download_button(
-            "下载分流结果 CSV",
-            data=assignments_to_csv(rows).encode("utf-8-sig"),
-            file_name="ab_split_assignments.csv",
-            mime="text/csv",
-            key="download_split_csv",
-        )
 
 
 def render_simulation():
@@ -1410,6 +1500,33 @@ def render_report_export():
                 f"- **{item.get('label', '—')}** · {item.get('confirmed_at', '—')}"
             )
 
+    if st.session_state.get("ab_analysis_result"):
+        st.markdown("---")
+        st.markdown("##### 📥 导出分析结果")
+
+        blocked = st.session_state.get("_data_quality_blocked", False)
+        if blocked:
+            st.error(
+                "🚫 数据质量存在红灯阻断项，结论可能不可靠。"
+                " 请先在 **统计检验** 页查看数据质量报告并修复问题。"
+            )
+        else:
+            export_json = json.dumps(
+                {"analysis": st.session_state.ab_analysis_result,
+                 "core_metrics": st.session_state.get("ab_core_metrics_analyses", []),
+                 "guardrails": st.session_state.get("ab_guardrail_display_rows", []),
+                 "decision": st.session_state.get("final_decision_history", [])},
+                ensure_ascii=False, default=str, indent=2,
+            )
+            st.download_button(
+                "下载分析结果 (JSON)",
+                data=export_json,
+                file_name=f"ab_analysis_{datetime.date.today().isoformat()}.json",
+                mime="application/json",
+                use_container_width=True,
+            )
+        has_any = True
+
     if not has_any:
         st.info("暂无可展示内容。请先在 **开启 A/B 实验** 中完成分析，并在 **统计检验** 中查看结果。")
 
@@ -1448,7 +1565,47 @@ def render_workflow_sidebar() -> str:
             st.sidebar.markdown("</div>", unsafe_allow_html=True)
 
     st.session_state.workflow_group = _workflow_group_id(current_step)
+    st.sidebar.markdown("---")
+    _render_persistence_sidebar()
     return current_step
+
+
+def _render_persistence_sidebar():
+    """侧边栏：实验存档（保存/加载）。"""
+    from persistence import delete_experiment, list_experiments, load_experiment, save_experiment
+
+    with st.sidebar.expander("💾 实验存档", expanded=False):
+        name = st.text_input("实验名称", key="persist_exp_name", placeholder="输入名称后保存")
+        desc = st.text_input("备注（可选）", key="persist_exp_desc", placeholder="例如：推荐算法 v2 AB测试")
+        col1, col2 = st.columns(2)
+        with col1:
+            if st.button("💾 保存", use_container_width=True, disabled=not name, key="persist_save"):
+                exp_id = save_experiment(name, desc)
+                st.session_state.persist_exp_name = ""
+                st.session_state.persist_exp_desc = ""
+                st.success(f"已保存 (ID: {exp_id})")
+                st.rerun()
+
+        experiments = list_experiments()
+        if experiments:
+            with col2:
+                if st.button("🔄 刷新列表", use_container_width=True, key="persist_refresh"):
+                    st.rerun()
+            opts = {f"#{e['id']} {e['name']} ({e['updated_at'][:10]})": e["id"] for e in experiments}
+            selected = st.selectbox("已保存的实验", list(opts.keys()), key="persist_select")
+            exp_id = opts[selected]
+            lc1, lc2 = st.columns(2)
+            with lc1:
+                if st.button("📂 加载", use_container_width=True, key="persist_load"):
+                    if load_experiment(exp_id):
+                        st.success("已加载！页面即将刷新。")
+                        st.rerun()
+                    else:
+                        st.error("加载失败。")
+            with lc2:
+                if st.button("🗑 删除", use_container_width=True, key="persist_delete"):
+                    delete_experiment(exp_id)
+                    st.rerun()
 
 
 def render_app():

@@ -56,11 +56,15 @@ def analyze_user_id_missing(df: pd.DataFrame, labels: List[str]) -> Dict[str, An
             )
         if by_version:
             rates = [float(r["缺失数"]) / max(r["样本量"], 1) for r in by_version]
-            _, p = stats.chisquare(
-                [int(r["缺失数"]) for r in by_version],
-                [missing_rate * r["样本量"] for r in by_version],
-            )
-            group_imbalance_p = float(p)
+            f_exp = [missing_rate * r["样本量"] for r in by_version]
+            if all(v <= 0 for v in f_exp):
+                group_imbalance_p = None
+            else:
+                _, p = stats.chisquare(
+                    [int(r["缺失数"]) for r in by_version],
+                    f_exp,
+                )
+                group_imbalance_p = float(p)
         else:
             group_imbalance_p = None
     else:
