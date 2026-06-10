@@ -16,7 +16,8 @@ from aa_diagnostic import (
     get_fix_snippet_meta,
     run_aa_failure_diagnostics,
 )
-from ab_stats import calc_total_sample
+from ab_stats import calc_total_sample, core_metric_column
+from ab_simulation import CORE_METRIC_BASELINES
 from ab_transition import get_formal_split_result
 from splitting import (
     default_ratios,
@@ -324,13 +325,16 @@ def generate_aa_simulated_data(
     else:
         metric = rng.normal(core["baseline_mean"], core["std"], size=n_users)
 
+    # 额外核心指标（与决策指标同分布，AA 各组不应有差异）
+    extra_metrics = _extra_core_metric_names()
+
     user_type = rng.choice(["新用户", "老用户"], size=n_users)
     device = rng.choice(["移动端", "PC端", "平板"], size=n_users)
     channel = rng.choice(["自然流量", "付费投放", "社交分享"], size=n_users)
     user_level = rng.choice(["普通", "银牌", "金牌", "钻石"], size=n_users)
     city = rng.choice(["一线城市", "新一线城市", "其他城市"], size=n_users)
 
-    data = {
+    data: Dict[str, Any] = {
         "user_id": user_ids,
         "device_id": device_ids,
         "request_seq": np.arange(n_users),
@@ -347,6 +351,9 @@ def generate_aa_simulated_data(
         "registration_days": rng.integers(1, 365, size=n_users),
         "historical_spend": rng.lognormal(5.0, 0.8, size=n_users),
     }
+    for em_name in extra_metrics:
+        extra_p = float(CORE_METRIC_BASELINES.get(em_name, 0.20))
+        data[core_metric_column(em_name)] = rng.binomial(1, extra_p, size=n_users).astype(float)
     if strata is not None:
         data["stratum"] = strata
     return pd.DataFrame(data)
@@ -374,6 +381,11 @@ def generate_aa_from_split_result(
     if "request_seq" not in out.columns:
         out["request_seq"] = np.arange(len(out))
     out["core_metric_value"] = metric
+    # 额外核心指标列
+    extra_metrics = _extra_core_metric_names()
+    for em_name in extra_metrics:
+        extra_p = float(CORE_METRIC_BASELINES.get(em_name, 0.20))
+        out[core_metric_column(em_name)] = rng.binomial(1, extra_p, size=n).astype(float)
     if "is_new_user" not in out.columns:
         is_new = rng.random(n) < 0.35
         out["is_new_user"] = np.where(is_new, "新用户", "老用户")
@@ -408,14 +420,31 @@ def chi_square_uniformity(counts: pd.Series, labels: List[str]) -> Dict[str, Any
     }
 
 
-def test_core_metric_aa(df: pd.DataFrame, core: Dict[str, Any], labels: List[str]) -> Dict[str, Any]:
-    groups = [df.loc[df["version"] == lb, "core_metric_value"].values for lb in labels]
+def test_core_metric_aa(
+    df: pd.DataFrame, core: Dict[str, Any], labels: List[str], metric_col: str = "core_metric_value"
+) -> Dict[str, Any]:
+    groups = [df.loc[df["version"] == lb, metric_col].values for lb in labels]
     groups = [g for g in groups if len(g) > 0]
+
+    if len(groups) < 2:
+        return {
+            "test_name": "无法检验（单组）",
+            "stat": 0.0,
+            "p": 1.0,
+            "rates": [df[df["version"] == lb][metric_col].mean()
+                      if len(df[df["version"] == lb]) > 0 else 0.0 for lb in labels],
+            "cis": [(0.0, 0.0) for _ in labels],
+            "labels": labels,
+            "metric_type": core["type"],
+            "metric_name": core.get("name", "核心指标"),
+            "pass": False,
+            "error": "所有用户在同一变体组，无法比较。请确保 API 分流正确分配到多个变体。",
+        }
 
     if core["type"] == "比例类":
         table = []
         for lb in labels:
-            sub = df[df["version"] == lb]["core_metric_value"]
+            sub = df[df["version"] == lb][metric_col]
             conv = int(sub.sum())
             n = len(sub)
             table.append([conv, n - conv])
@@ -424,7 +453,7 @@ def test_core_metric_aa(df: pd.DataFrame, core: Dict[str, Any], labels: List[str
         rates = []
         cis = []
         for lb in labels:
-            sub = df[df["version"] == lb]["core_metric_value"]
+            sub = df[df["version"] == lb][metric_col]
             n = len(sub)
             rate = sub.mean() if n else 0.0
             rates.append(rate)
@@ -554,8 +583,9 @@ def run_aa_test(
 def aa_report_passed(report: Dict[str, Any]) -> bool:
     if not report["uniformity"]["pass"]:
         return False
-    if not report["core_test"]["pass"]:
-        return False
+    for ct in report.get("core_tests", [report.get("core_test", {})]):
+        if ct and not ct.get("pass"):
+            return False
     for ar in report["attr_results"]:
         if not ar.get("skip") and not ar.get("pass"):
             return False
@@ -649,6 +679,55 @@ def run_covariate_diagnostics(df: pd.DataFrame, labels: List[str]) -> List[Dict[
     return results
 
 
+def _aa_dataframe_from_events(events_df: pd.DataFrame, config: Dict[str, Any]) -> pd.DataFrame:
+    """从实时事件表构建 AA 测试所需的 DataFrame。
+
+    事件表列: user_id, variant, event_name, event_value, timestamp
+    输出列: user_id, version, metric_value, core_metric_value[, 其他指标列]
+    """
+    if events_df.empty:
+        return pd.DataFrame(columns=["user_id", "version", "metric_value", "core_metric_value"])
+
+    core_name = (config.get("core") or {}).get("name", "")
+    # 透视：每个 user_id + variant 一行，各 event_name 作为列
+    pivot = events_df.pivot_table(
+        index=["user_id", "variant"],
+        columns="event_name",
+        values="event_value",
+        aggfunc="mean",
+    ).reset_index()
+    # AA 测试代码统一用 version 列名
+    pivot = pivot.rename(columns={"variant": "version"})
+
+    # 确定 metric_value 列（AA 测试还需要 core_metric_value）
+    if core_name and core_name in pivot.columns:
+        pivot = pivot.rename(columns={core_name: "metric_value"})
+        pivot["core_metric_value"] = pivot["metric_value"]
+    elif "metric_value" not in pivot.columns:
+        # 取第一个非索引列作为 metric_value
+        other_cols = [c for c in pivot.columns if c not in ("user_id", "version")]
+        if other_cols:
+            pivot = pivot.rename(columns={other_cols[0]: "metric_value"})
+            pivot["core_metric_value"] = pivot["metric_value"]
+        else:
+            pivot["metric_value"] = 0
+            pivot["core_metric_value"] = 0
+
+    # 填补缺失值
+    for col in pivot.columns:
+        if col not in ("user_id", "version") and pivot[col].dtype in ("float64", "int64"):
+            pivot[col] = pivot[col].fillna(0)
+
+    return pivot
+
+
+def _extra_core_metric_names() -> List[str]:
+    """除决策指标外的其他核心指标名。"""
+    core_list = st.session_state.get("core_metrics_list") or []
+    decision_name = (st.session_state.get("core_metric") or {}).get("name", "")
+    return [n for n in core_list if n and n != decision_name]
+
+
 def _is_real_csv_aa_mode(is_sim_mode: bool, use_split: bool) -> bool:
     return (not is_sim_mode) and use_split and _has_csv_split_result()
 
@@ -714,7 +793,20 @@ def build_aa_report(
 
     counts = df["version"].value_counts()
     uniformity = chi_square_uniformity(counts, labels)
-    core_test = test_core_metric_aa(df, core, labels)
+
+    # 检验所有核心指标
+    core_list = st.session_state.get("core_metrics_list") or []
+    core_tests = []
+    decision_name = core.get("name", "")
+    for m_name in core_list:
+        col = "core_metric_value" if m_name == decision_name else core_metric_column(m_name)
+        if col not in df.columns:
+            continue
+        mc = dict(core) if m_name == decision_name else {"type": "比例类", "name": m_name}
+        result = test_core_metric_aa(df, mc, labels, metric_col=col)
+        core_tests.append(result)
+    if not core_tests:
+        core_tests = [test_core_metric_aa(df, core, labels)]  # 兜底
 
     if covariate_balance is None:
         covariate_balance = (
@@ -728,7 +820,8 @@ def build_aa_report(
     return {
         "df": df,
         "uniformity": uniformity,
-        "core_test": core_test,
+        "core_test": core_tests[0] if core_tests else {},
+        "core_tests": core_tests,
         "attr_results": covariate_balance,
         "covariate_balance": covariate_balance,
         "config": config,
@@ -741,7 +834,8 @@ def build_aa_report(
         "overall_pass": aa_report_passed(
             {
                 "uniformity": uniformity,
-                "core_test": core_test,
+                "core_test": core_tests[0] if core_tests else {},
+                "core_tests": core_tests,
                 "attr_results": [],
             }
         ),
@@ -944,12 +1038,12 @@ def _render_failure_assistant(report: Dict[str, Any]):
     if not assistant:
         return
 
-    st.markdown("### 诊断助手")
+    st.markdown("##### 诊断助手")
     st.caption("AA 未通过时自动检测 user_id 质量、时序模式与哈希桶配置。")
 
     missing = assistant.get("missing") or {}
     if not missing.get("skip"):
-        st.markdown("#### user_id 缺失率")
+        st.caption("**user_id 缺失率**")
         st.metric("总体缺失率", f"{missing.get('missing_rate_pct', 0):.2f}%")
         if missing.get("by_version"):
             st.dataframe(
@@ -966,7 +1060,7 @@ def _render_failure_assistant(report: Dict[str, Any]):
 
     autocorr = assistant.get("autocorr") or {}
     if not autocorr.get("skip"):
-        st.markdown("#### user_id 时序自相关")
+        st.caption("**user_id 时序自相关**")
         ac1, ac2 = st.columns(2)
         m_ac = autocorr.get("missing_autocorr")
         u_ac = autocorr.get("user_id_autocorr")
@@ -976,7 +1070,7 @@ def _render_failure_assistant(report: Dict[str, Any]):
             st.info(note)
 
     bucket_cfg = assistant.get("bucket_cfg") or {}
-    st.markdown("#### 哈希桶区间配置")
+    st.caption("**哈希桶区间配置**")
     st.caption(
         f"总桶数 **{bucket_cfg.get('hash_buckets', 10000)}** · "
         f"算法 **{bucket_cfg.get('algorithm')}** · 盐值 `{bucket_cfg.get('salt')}`"
@@ -1147,10 +1241,12 @@ def render_aa_report(report: Dict[str, Any]):
             _render_covariate_diagnostics(report["covariate_diagnostics"])
 
     # 区块 1：分桶人数 + 均匀性检验（合并展示，避免与「自动分桶」重复）
-    st.markdown("### 区块 1：分桶与样本量均匀性")
+    st.markdown("##### 区块 1：分桶与样本量均匀性")
+    st.caption("验证各组人数分布符合预设比例，无显著偏差。")
     u = report["uniformity"]
     total = int(u["observed"].sum())
     ratios_cfg = report["config"].get("ratios") or default_ratios(len(labels))
+
     cols = st.columns(len(labels))
     for i, lb in enumerate(labels):
         cnt = int(u["observed"][i])
@@ -1180,43 +1276,62 @@ def render_aa_report(report: Dict[str, Any]):
         _warn_if_fail(u["p"], reasons)
 
     # 区块 2
-    st.markdown("### 区块 2：核心指标基线一致性")
-    ct = report["core_test"]
-    st.caption(f"核心指标：**{ct['metric_name']}**（{ct['metric_type']}）· {ct['test_name']}")
+    st.markdown("##### 区块 2：核心指标基线一致性")
+    st.caption("验证对照组和实验组的用户在核心指标上无统计显著差异。")
+    core_tests = report.get("core_tests", [report.get("core_test", {})])
+    core_tests = [ct for ct in core_tests if ct]
 
-    rows = []
-    for i, lb in enumerate(labels):
-        lo, hi = ct["cis"][i]
-        val = ct["rates"][i]
-        if ct["metric_type"] == "比例类":
-            rows.append(
-                {
-                    "版本": lb,
-                    "指标值": f"{val*100:.2f}%",
-                    "95% CI": f"[{lo*100:.2f}%, {hi*100:.2f}%]",
-                }
-            )
+    if len(core_tests) == 1:
+        ct = core_tests[0]
+        st.caption(f"核心指标：**{ct['metric_name']}**（{ct['metric_type']}）· {ct['test_name']}")
+        rows = []
+        for i, lb in enumerate(labels):
+            lo, hi = ct["cis"][i]
+            val = ct["rates"][i]
+            if ct["metric_type"] == "比例类":
+                rows.append({"版本": lb, "指标值": f"{val*100:.2f}%",
+                             "95% CI": f"[{lo*100:.2f}%, {hi*100:.2f}%]"})
+            else:
+                rows.append({"版本": lb, "指标值": f"{val:.2f}",
+                             "95% CI": f"[{lo:.2f}, {hi:.2f}]"})
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        st.write(f"检验统计量 = **{ct['stat']:.4f}**，p = **{ct['p']:.4f}**")
+        if ct["pass"]:
+            st.success("✅ 核心指标在组间无显著差异")
         else:
-            rows.append(
-                {
-                    "版本": lb,
-                    "指标值": f"{val:.2f}",
-                    "95% CI": f"[{lo:.2f}, {hi:.2f}]",
-                }
-            )
-    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-    st.write(f"检验统计量 = **{ct['stat']:.4f}**，p = **{ct['p']:.4f}**")
-    if ct["pass"]:
-        st.success("✅ 核心指标在组间无显著差异")
+            st.error("❌ 核心指标存在显著差异")
     else:
-        st.error("❌ 核心指标存在显著差异，建议排查原因或增大样本量")
-        _warn_if_fail(
-            ct["p"],
-            ["分流携带偏差", "样本量不足", "随机波动（可加大样本 rerun）"],
-        )
+        # 多指标表格
+        tab_rows = []
+        all_pass = True
+        for ct in core_tests:
+            ctrl_rate = ct["rates"][0] if len(ct["rates"]) > 0 else 0
+            treat_rate = ct["rates"][1] if len(ct["rates"]) > 1 else 0
+            diff = treat_rate - ctrl_rate
+            p_val = ct["p"]
+            passed = ct["pass"]
+            if not passed:
+                all_pass = False
+            is_proportion = ct.get("metric_type") == "比例类"
+            tab_rows.append({
+                "指标": ct["metric_name"],
+                f"{labels[0]}" if len(labels) > 0 else "对照组":
+                    f"{ctrl_rate*100:.1f}%" if is_proportion else f"{ctrl_rate:.2f}",
+                f"{labels[1]}" if len(labels) > 1 else "实验组":
+                    f"{treat_rate*100:.1f}%" if is_proportion else f"{treat_rate:.2f}",
+                "差异": f"{diff*100:+.1f}pp" if is_proportion else f"{diff:+.2f}",
+                "p 值": f"{p_val:.4f}",
+                "结论": "✅ 无显著差异" if passed else "⚠️ 有差异",
+            })
+        st.dataframe(pd.DataFrame(tab_rows), use_container_width=True, hide_index=True)
+        if all_pass:
+            st.success("✅ 所有核心指标 p ≥ 0.05，基线一致。")
+        else:
+            st.error("❌ 部分核心指标存在显著差异，建议排查原因。")
 
     # 区块 3：协变量平衡检验（真实 CSV 小流量）
-    st.markdown("### 区块 3：协变量平衡检验")
+    st.markdown("##### 区块 3：协变量平衡检验")
+    st.caption("检验各组在混杂变量上的分布是否一致。存在显著差异说明随机化可能失败或样本量不足。")
     if report.get("covariate_enabled"):
         st.caption("检验上传 CSV 中指定属性在各实验组间是否均衡。")
     else:
@@ -1272,8 +1387,6 @@ def render_aa_report(report: Dict[str, Any]):
 
 
 def render_aa_test():
-    st.caption("正式实验前验证分流与各组基线是否一致（各组实际为相同版本/相同分布）。")
-
     config = _get_aa_config()
     if not config:
         st.warning("请先在 **指标配置** 中保存核心指标，并在 **样本量计算器** 中配置 **决策指标参数**。")
@@ -1283,48 +1396,87 @@ def render_aa_test():
     total_from_sample = _aa_total_users_from_sample(sample, config["n_variants"])
 
     st.info(
-        "AA 测试将按与正式实验相同的 **哈希分桶** 规则，把用户划入对照组/实验组"
-        "（各组指标来自同一分布，仅验证分桶是否均衡）。"
+        "正式实验前，对用户执行与正式实验完全相同的 **哈希分桶** 逻辑，"
+        "确保两组用户在实验前不存在天然差异。"
     )
+
+    st.markdown("##### 实验参数配置")
+    labels = config["labels"]
+    ratios = config.get("ratios") or default_ratios(config["n_variants"])
+    # 不可编辑参数（来自前面流程）
+    st.caption("以下参数来自 **实验基础配置**、**样本量计算器** 和 **随机分流**。")
+    param_rows = []
     if total_from_sample:
         n_per = int(sample.get("n", 0))
-        st.success(
-            f"已读取样本量计算器结果：每组 **{n_per:,}** 人，合计 **{total_from_sample:,}** 人。"
-            f"运行测试时将自动分入 **{' / '.join(config['labels'])}**。"
-        )
-
-    c1, c2, c3 = st.columns(3)
-    c1.metric("实验设计", config["exp_design"])
-    c2.metric("版本数", config["n_variants"])
-    c3.metric("分流方式", config.get("split_method", "哈希"))
-    st.caption(
-        "以上配置来自 **实验基础配置** 与 **随机分流**，"
-        "与后续灰度验证、A/B 衔接方式无关；AA 测试完成后此处不应变化。"
+        param_rows.append({"参数": "📦 每组样本量", "值": f"{n_per:,} 人"})
+        param_rows.append({"参数": "📊 总样本量", "值": f"{total_from_sample:,} 人"})
+    for lb, r in zip(labels, ratios):
+        param_rows.append({"参数": f"🎯 {lb} 比例", "值": f"{r:.0f}%"})
+    param_rows.append({"参数": "🧂 哈希盐值", "值": config.get("salt", "—")})
+    param_rows.append({"参数": "🔐 哈希算法", "值": config.get("algorithm", "MD5")})
+    param_rows.append({"参数": "🧪 实验设计", "值": config.get("exp_design", "—")})
+    param_rows.append({"参数": "🔢 版本数", "值": str(config["n_variants"])})
+    st.dataframe(
+        pd.DataFrame(param_rows), use_container_width=True, hide_index=True,
     )
 
-    if total_from_sample:
-        ratio_text = " / ".join(
-            f"{lb} {r:.0f}%"
-            for lb, r in zip(
-                config["labels"],
-                config.get("ratios") or default_ratios(config["n_variants"]),
-            )
-        )
-        st.caption(f"预设分流比例：{ratio_text} · 盐值 `{config['salt']}` · 算法 {config.get('algorithm', 'MD5')}")
+    # 可调节参数
+    st.caption("以下参数可在此页面调整。")
+    default_n = _aa_default_n_users(sample if sample else None, config["n_variants"])
+    n_help = (
+        f"默认等于样本量计算器总样本量（{default_n:,}）。"
+        if total_from_sample
+        else "建议与样本量计算器中的总样本量一致。"
+    )
+    c1, c2 = st.columns(2)
+    n_users = c1.number_input(
+        "测试用户数 / 目标样本量",
+        min_value=200, max_value=500_000, value=default_n, step=100,
+        help=n_help, key="aa_n_users",
+    )
+    seed = c2.number_input("随机种子", 0, 999999, 42, 1, key="aa_seed",
+                           help="控制随机数生成，相同种子可复现结果。")
 
+    st.markdown("##### 运行模式")
     data_mode = st.radio(
         "运行模式",
-        ["模拟数据模式", "真实小流量模式（模拟生产）"],
+        ["模拟数据模式", "真实小流量模式（模拟生产）", "实时接入"],
         key="aa_data_mode",
+        label_visibility="collapsed",
     )
 
     is_sim_mode = "模拟数据" in data_mode
-    st.markdown("**AA 测试数据来源**")
+    is_live_mode = "实时接入" in data_mode
+
+    # — 共享 CSV 上传（仅真实小流量模式）—
+    if "真实小流量" in data_mode:
+        with st.expander("📎 上传全量数据 CSV（可选，所有阶段共享）", expanded=False):
+            from data_loader import render_shared_uploader
+            shared_df = render_shared_uploader("aa")
+            if shared_df is not None:
+                st.session_state._aa_shared_df = shared_df
+
+    st.markdown("##### AA 测试数据来源")
     use_split = False
     real_split_blocked = False
     use_regenerate = False
 
-    if is_sim_mode:
+    if is_live_mode:
+        import persistence
+        exp_id = st.session_state.get("_live_experiment_id")
+        if exp_id:
+            df = persistence.get_experiment_events_df(exp_id)
+            live_users = persistence.get_events_user_count(exp_id)
+            st.success(
+                f"实时接入：已从实验 #{exp_id} 读取 **{live_users}** 个用户、"
+                f"**{len(df)}** 条事件。将按 variant 分组检验指标均衡性。"
+            )
+        else:
+            st.warning("请先在「实验管理」中加载实验，然后通过 API 上报 AA 期数据。")
+            live_users = 0
+        use_split = False
+        real_split_blocked = live_users == 0
+    elif is_sim_mode:
         sim_options = [AA_SPLIT_USE_SAVED_SIM, AA_SPLIT_REGENERATE]
         split_source = st.radio(
             "AA 测试数据来源",
@@ -1358,9 +1510,11 @@ def render_aa_test():
         st.session_state.pop("aa_strat_defaults_applied", None)
         st.session_state._aa_regen_active = regen_active
 
-    st.markdown("**分层分流**")
+    st.markdown("##### 分层分流")
     if use_split or (not is_sim_mode and not real_split_blocked):
         st.info(format_stratified_summary(saved_stratified, saved_dims))
+        if not saved_stratified:
+            st.caption("如需启用，请返回「随机分流」页 → 展开「实验配置（高级）」→ 勾选分层分流。")
         use_stratified = saved_stratified
         stratum_dimensions = saved_dims
         strata_config_valid = True
@@ -1376,30 +1530,15 @@ def render_aa_test():
         stratum_dimensions = []
         strata_config_valid = True
 
-    default_n = _aa_default_n_users(sample if sample else None, config["n_variants"])
-    n_help = (
-        f"默认等于样本量计算器总样本量（{default_n:,}）。"
-        if total_from_sample
-        else "建议与样本量计算器中的总样本量一致。"
-    )
-
-    n_users = st.number_input(
-        "测试用户数 / 目标样本量",
-        min_value=200,
-        max_value=500_000,
-        value=default_n,
-        step=100,
-        help=n_help,
-        key="aa_n_users",
-    )
-    seed = st.number_input("随机种子", 0, 999999, 42, 1, key="aa_seed")
-
     if is_sim_mode and use_regenerate:
         if st.button("运行 10 次，查看 p 值分布", key="aa_btn_run_10"):
             st.session_state.aa_run_10_pending = True
 
     real_days = 1
     if "真实小流量" in data_mode:
+        # 检查共享 CSV
+        if st.session_state.get("_aa_shared_df") is not None:
+            st.success(f"已从共享 CSV 加载 **{len(st.session_state._aa_shared_df)}** 行数据。")
         real_days = st.slider("模拟运行天数", 1, 7, 1, key="aa_real_days")
 
     is_real_csv = _is_real_csv_aa_mode(is_sim_mode, use_split)
@@ -1471,6 +1610,18 @@ def render_aa_test():
     col_a, col_b = st.columns(2)
     run_aa = col_a.button("运行 AA 测试", type="primary", key="aa_run_btn")
     rerun_aa = col_b.button("重新运行 AA 测试", key="aa_rerun_btn")
+    st.markdown(
+        '<div style="background:#F9FAFB;border:1px solid #E5E7EB;border-radius:8px;padding:0.75rem 1rem;margin-top:0.75rem;">'
+        '<p style="font-size:0.85rem;font-weight:600;color:#374151;margin:0 0 0.5rem;">📌 AA 测试通过标准（全部满足）</p>'
+        '<p style="font-size:0.82rem;color:#6B7280;margin:0 0 0.25rem;">'
+        '1. 样本量均匀性：卡方检验 p ≥ 0.05 且各组分流比例偏差 < 1%</p>'
+        '<p style="font-size:0.82rem;color:#6B7280;margin:0 0 0.25rem;">'
+        '2. 核心指标基线一致性：每个核心指标的假设检验 p ≥ 0.05</p>'
+        '<p style="font-size:0.82rem;color:#6B7280;margin:0;">'
+        '3.（可选）协变量平衡：若勾选，则各协变量 p ≥ 0.05 或 SMD < 0.1</p>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
 
     if compare_units_btn:
         st.session_state.aa_compare_units_requested = True
@@ -1533,16 +1684,8 @@ def render_aa_test():
             }
         )
 
-        if real_split_blocked:
+        if real_split_blocked and not is_live_mode:
             st.error("暂无可用分组结果，请先上传 CSV 并执行随机分流。")
-            return
-
-        if use_split and not _has_split_result():
-            st.error("请先在「随机分流」页执行分流，再使用固定数据集模式。")
-            return
-
-        if not is_sim_mode and use_split and not _has_csv_split_result():
-            st.error("真实小流量模式须使用随机分流页上传 CSV 后的分组结果。")
             return
 
         progress = st.progress(0, text="准备 AA 测试…")
@@ -1552,12 +1695,36 @@ def render_aa_test():
             progress.progress(min(1.0, ratio), text=msg)
             status.caption(msg)
 
+        if is_live_mode:
+            # 实时接入：从 events 表读取数据，转换为 AA DataFrame
+            import persistence
+            exp_id = st.session_state.get("_live_experiment_id")
+            if not exp_id:
+                st.error("请先在「实验管理」中加载实验。")
+                return
+            events_df = persistence.get_experiment_events_df(exp_id)
+            if events_df.empty:
+                st.error("暂无实时事件数据，请先通过 API 上报 AA 期数据。")
+                return
+            df = _aa_dataframe_from_events(events_df, config)
+            on_progress(1.0, f"实时接入：已加载 {len(df)} 个用户、{len(events_df)} 条事件")
+        elif use_split and not _has_split_result():
+            st.error("请先在「随机分流」页执行分流，再使用固定数据集模式。")
+            return
+
+        if not is_sim_mode and use_split and not _has_csv_split_result():
+            st.error("真实小流量模式须使用随机分流页上传 CSV 后的分组结果。")
+            return
+
         split_df = None
         formal_split = get_formal_split_result()
         if use_split and formal_split.get("rows"):
             split_df = pd.DataFrame(formal_split["rows"])
 
-        if split_df is not None:
+        if is_live_mode:
+            # 实时接入已完成数据加载，跳过模拟路径
+            pass
+        elif split_df is not None:
             split_saved = formal_split
             metric_seed = int(split_saved.get("seed", seed))
             on_progress(0.5, "基于已分流用户生成 AA 指标…")
@@ -1626,7 +1793,12 @@ def render_aa_test():
             on_progress(0.95, "运行属性诊断…")
             cov_diag = run_covariate_diagnostics(df, config["labels"])
 
-        split_audit = analyze_split_algorithm_design(df, config)
+        # 分流算法审计仅在真实数据模式下有意义（模拟数据本身就是哈希生成的）
+        split_audit = (
+            analyze_split_algorithm_design(df, config)
+            if not is_sim_mode
+            else {"skip": True, "reason": "模拟数据模式，跳过哈希审计"}
+        )
         cov_balance = (
             run_covariate_balance_checks(df, cov_specs, config["labels"])
             if covariate_enabled

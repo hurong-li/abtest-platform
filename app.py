@@ -3,6 +3,8 @@ import datetime
 import io
 import json
 import math
+
+import plot_style  # noqa: F401 — 初始化 matplotlib 中文字体
 from typing import Any, Dict, List, Optional, Tuple
 
 import matplotlib.pyplot as plt
@@ -35,9 +37,10 @@ from experiment_report import render_experiment_report_sections, render_statisti
 from change_type_ui import render_change_type_selector
 from rollout_simulation import (
     CHANGE_TYPES,
+    CHANGE_TYPE_SCORE_CONFIG,
     CODE_QUALITY_SCORE_INTRO,
     change_type_reference_rows,
-    code_quality_score_formula_html,
+    get_score_config,
 )
 from metric_config import (
     render_decision_metric_params,
@@ -64,8 +67,6 @@ from splitting import (
 )
 
 # 请改成你的笔名
-AUTHOR_PEN_NAME = "lihurong"
-
 st.set_page_config(page_title="A/B 测试分析", layout="wide")
 
 if "page" not in st.session_state:
@@ -82,7 +83,6 @@ if st.session_state.page == "welcome" and not st.session_state.get("_auto_load_c
         if exps:
             latest = exps[0]
             load_experiment(latest["id"])
-            st.session_state.page = "app"
             st.session_state._auto_loaded = latest["name"]
             # 防止触发"未保存修改"弹窗
             st.session_state.pop("_metric_widgets_synced", None)
@@ -243,6 +243,11 @@ def _render_sidebar_header():
         '<hr class="sidebar-divider" />',
         unsafe_allow_html=True,
     )
+    # 实验管理入口
+    if st.sidebar.button("📋 实验管理", key="sidebar_exp_mgmt",
+                         help="查看、搜索、对比所有已保存的实验"):
+        st.session_state.page = "experiments"
+        st.rerun()
 
 
 def assignments_to_csv(rows: List[dict]) -> str:
@@ -260,13 +265,6 @@ def _show_auto_load_notification():
     name = st.session_state.pop("_auto_loaded", None)
     if name:
         st.toast(f"📂 已自动加载上次实验：{name}", icon="💾")
-
-
-def render_author_header():
-    _show_auto_load_notification()
-    _, author_col = st.columns([5, 1])
-    with author_col:
-        st.markdown(f"开发者 · **{AUTHOR_PEN_NAME}**")
 
 
 def _show_center_toast(message: str, *, duration_ms: int = 3000) -> None:
@@ -321,8 +319,14 @@ def _show_center_toast(message: str, *, duration_ms: int = 3000) -> None:
 
 
 def render_welcome():
-    if st.session_state.pop("welcome_toast_pending", False):
-        _show_center_toast("暂不开启，可随时点击 Yes 开启")
+    # 已确认退出 → 显示退出画面
+    if st.session_state.get("_welcome_exited"):
+        st.markdown("<div style='height: 30vh'></div>", unsafe_allow_html=True)
+        st.markdown(
+            "<h2 style='text-align:center;color:#9CA3AF;'>已退出，关闭此页面即可 👋</h2>",
+            unsafe_allow_html=True,
+        )
+        return
 
     st.markdown(
         """
@@ -339,24 +343,16 @@ def render_welcome():
         unsafe_allow_html=True,
     )
 
-    render_author_header()
-
-    if not st.session_state.get("welcome_panel_open", True):
-        st.markdown("<div style='height: 28vh'></div>", unsafe_allow_html=True)
-        _, center, _ = st.columns([1, 0.6, 1])
-        with center:
-            if st.button("Yes", type="primary", use_container_width=True, key="welcome_yes_after_dismiss"):
-                st.session_state.page = "app"
-                st.session_state.welcome_panel_open = True
-                request_workflow_scroll_to_top()
-                st.rerun()
-        return
-
     st.markdown("<div style='height: 20vh'></div>", unsafe_allow_html=True)
 
     _, center, _ = st.columns([1, 1.1, 1])
     with center:
         st.markdown('<h1 class="welcome-title">开启 A/B 实验</h1>', unsafe_allow_html=True)
+        # 已保存实验提示
+        from persistence import list_experiments
+        exps = list_experiments()
+        if exps:
+            st.caption(f"📂 已保存 **{len(exps)}** 个实验")
         yes_col, no_col = st.columns(2)
         with yes_col:
             if st.button("Yes", type="primary", use_container_width=True):
@@ -366,9 +362,23 @@ def render_welcome():
                 st.rerun()
         with no_col:
             if st.button("No", use_container_width=True):
-                st.session_state.welcome_panel_open = False
-                st.session_state.welcome_toast_pending = True
+                st.session_state._confirm_exit = True
                 st.rerun()
+
+        # 确认退出弹窗
+        if st.session_state.get("_confirm_exit"):
+            st.warning("确定不开启实验吗？")
+            cc1, cc2 = st.columns(2)
+            with cc1:
+                if st.button("确定退出", key="confirm_exit_yes"):
+                    st.session_state.pop("_confirm_exit", None)
+                    st.session_state._welcome_exited = True
+                    st.rerun()
+            with cc2:
+                if st.button("取消", key="confirm_exit_no"):
+                    st.session_state.pop("_confirm_exit", None)
+                    st.rerun()
+
 
 
 EXPERIMENT_DURATION_HELP = "实验通常需要覆盖一个完整周期（如7天）以消除周期性偏差"
@@ -470,7 +480,7 @@ def render_experiment_basic_config():
     st.markdown("##### 改动类型（各实验组）")
     st.caption(
         "对照组无改动；每个实验组须选择一种改动类型（用于灰度技术模拟）。"
-        " 点击当前类型展开列表，**悬停**各选项可查看定义与案例。"
+        " 下拉选择类型，悬停 **?** 可查看定义。"
     )
     with st.expander("改动类型说明文档", expanded=False):
         st.dataframe(
@@ -487,20 +497,29 @@ def render_experiment_basic_config():
         label = labels[i]
         ct_key = f"exp_basic_change_type_{n_variants}_{i}"
         cq_key = f"exp_basic_code_quality_{n_variants}_{i}"
+
+        # 先初始化改动类型,再根据类型设置评分默认值
         if ct_key not in st.session_state:
             st.session_state[ct_key] = CHANGE_TYPES[0]
-        if cq_key not in st.session_state:
-            st.session_state[cq_key] = 80
+
+        current_ct = st.session_state.get(ct_key, CHANGE_TYPES[0])
+        score_cfg = get_score_config(current_ct)
+
+        if cq_key not in st.session_state or st.session_state[cq_key] == 0:
+            st.session_state[cq_key] = score_cfg["default"]
+
         with st.expander(version_display_label(label), expanded=(n_variants <= 3)):
-            render_change_type_selector(ct_key=ct_key, label="改动类型")
-            st.slider(
-                "代码质量评分",
-                0,
-                100,
-                key=cq_key,
-                help=CODE_QUALITY_SCORE_INTRO,
-            )
-            st.markdown(code_quality_score_formula_html(), unsafe_allow_html=True)
+            c1, c2 = st.columns(2)
+            with c1:
+                render_change_type_selector(ct_key=ct_key, label="改动类型")
+            with c2:
+                st.slider(
+                    score_cfg["label"],
+                    0,
+                    100,
+                    key=cq_key,
+                    help=f"0=最佳，100=最差。{score_cfg['meaning']}。",
+                )
         treatment_configs.append(
             {
                 "variant_index": i,
@@ -560,7 +579,7 @@ def _render_metrics_config_readout() -> None:
 
 
 def render_sample_calculator():
-    st.caption("基于「指标配置」中的决策核心指标参数，计算样本量与实验周期。")
+    st.caption("选择决策指标并填写参数，计算实验所需样本量与周期。")
 
     if not st.session_state.get("core_metrics_list"):
         st.warning("请先在 **「指标配置」** 环节选择核心指标并保存。")
@@ -577,6 +596,7 @@ def render_sample_calculator():
     guards = st.session_state.get("guardrail_metrics_list", [])
 
     exp_design, is_multi_arm, version_count, design_err = _parse_experiment_design_from_state()
+    st.markdown("##### 实验类型")
     if design_err:
         st.warning(f"请先在 **实验基础配置** 中完成实验类型设置：{design_err}")
     else:
@@ -587,9 +607,11 @@ def render_sample_calculator():
     st.markdown("##### 统计参数")
     c1, c2 = st.columns(2)
     with c1:
-        alpha = st.number_input("显著性水平 α", 0.01, 0.20, 0.05, 0.01, format="%.2f")
+        alpha = st.number_input("显著性水平 α", 0.01, 0.20, 0.05, 0.01, format="%.2f",
+                                help="第一类错误概率，通常设为 0.05。")
     with c2:
-        power = st.number_input("统计功效 1 − β", 0.50, 0.99, 0.80, 0.01, format="%.2f")
+        power = st.number_input("统计功效 1 − β", 0.50, 0.99, 0.80, 0.01, format="%.2f",
+                                help="第二类错误概率的补数，通常设为 0.80。")
 
     if st.button("计算样本量", type="primary", key="btn_calc_sample_size"):
         exp_design, is_multi_arm, version_count, design_err = (
@@ -633,112 +655,136 @@ def render_sample_calculator():
         total_sample = calc_total_sample(n, version_count) if version_count else None
 
         st.markdown("##### 样本量结果")
-        m1, m2, m3 = st.columns(3)
-        m1.metric("每组样本量", f"{n:,}")
-        m2.metric("总样本量", f"{total_sample:,}" if total_sample else "—")
-        m3.metric("核心指标", result.get("core_metric_name", "—"))
+        st.markdown(
+            '<div style="display:flex;gap:1rem;flex-wrap:wrap;">'
+            f'<div style="flex:1;min-width:160px;background:#F0F9FF;border:1px solid #BAE6FD;'
+            f'border-radius:8px;padding:1rem 1.2rem;">'
+            f'<span style="font-size:0.78rem;color:#64748B;">每组样本量</span><br>'
+            f'<span style="font-size:1.8rem;font-weight:700;color:#0369A1;">{n:,}</span>'
+            f'</div>'
+            f'<div style="flex:1;min-width:160px;background:#F0FDF4;border:1px solid #BBF7D0;'
+            f'border-radius:8px;padding:1rem 1.2rem;">'
+            f'<span style="font-size:0.78rem;color:#64748B;">总样本量</span><br>'
+            f'<span style="font-size:1.8rem;font-weight:700;color:#15803D;">{total_sample:,}</span>'
+            f'</div>'
+            f'<div style="flex:1;min-width:160px;background:#F8FAFC;border:1px solid #E2E8F0;'
+            f'border-radius:8px;padding:1rem 1.2rem;">'
+            f'<span style="font-size:0.78rem;color:#64748B;">核心指标</span><br>'
+            f'<span style="font-size:1.1rem;font-weight:600;color:#334155;">{result.get("core_metric_name", "—")}</span>'
+            f'</div></div>',
+            unsafe_allow_html=True,
+        )
 
         st.markdown("---")
         st.markdown("##### 实验周期预估")
-        traffic_source = st.radio(
-            "日均流量来源",
-            ["手动输入预估流量", "上传历史 CSV 自动计算"],
-            horizontal=True,
-            key="daily_traffic_source",
-        )
-
-        daily_traffic: Optional[float] = None
-
-        st.caption("实验流量占比：对照组% + 实验组%（例如 20% vs 20% 则为 40%）")
-        if traffic_source == "手动输入预估流量":
-            daily_traffic_str = st.text_input(
-                "预估平均每天流量",
-                placeholder="请输入日均进入实验的流量（人/次）",
-                key="daily_traffic_input",
+        with st.container(border=True):
+            traffic_source = st.radio(
+                "日均流量来源",
+                ["手动输入预估流量", "上传历史 CSV 自动计算"],
+                horizontal=True,
+                key="daily_traffic_source",
             )
-            if daily_traffic_str.strip():
-                try:
-                    daily_traffic = float(daily_traffic_str.strip())
-                    if daily_traffic <= 0:
-                        daily_traffic = None
-                    else:
-                        # 同步到 sample_result，供后续流量调整使用
-                        sr = st.session_state.get("sample_result") or {}
-                        if sr:
-                            sr["daily_traffic"] = daily_traffic
-                            st.session_state.sample_result = sr
-                except ValueError:
-                    daily_traffic = None
-        else:
-            st.caption(
-                "如果你有历史数据，请上传 CSV（含日期和访问量），"
-                "系统将自动计算日均流量及波动范围。"
+
+            daily_traffic: Optional[float] = None
+
+            # 从缓存恢复上次的值
+            saved = dict(st.session_state.get("sample_result") or {})
+            saved_pct = int(saved.get("traffic_pct", 40))
+            saved_daily = saved.get("daily_traffic")
+
+            traffic_pct = st.slider(
+                "实验总流量占比（实验组 + 对照组）",
+                1, 100, saved_pct, 5,
+                format="%d%%",
+                key="traffic_pct_slider",
+                help="例如对照组 20%、实验组 20%，总占比为 40%。",
             )
-            traffic_csv = st.file_uploader(
-                "上传历史流量 CSV",
-                type=["csv"],
-                key="traffic_history_csv",
-            )
-            if traffic_csv is not None:
-                try:
-                    hist_df = pd.read_csv(traffic_csv)
-                    hist_stats = analyze_traffic_history_csv(hist_df)
-                    st.session_state.traffic_history_stats = hist_stats
-                    daily_traffic = hist_stats["mean_daily"]
 
-                    c1, c2, c3, c4 = st.columns(4)
-                    c1.metric("统计天数", f"{hist_stats['n_days']} 天")
-                    c2.metric("日均流量", f"{hist_stats['mean_daily']:,.0f}")
-                    c3.metric(
-                        "波动范围",
-                        f"{hist_stats['min_daily']:,.0f} ~ {hist_stats['max_daily']:,.0f}",
-                    )
-                    c4.metric("标准差", f"{hist_stats['std_daily']:,.1f}")
-
-                    st.caption(
-                        f"识别列：**{hist_stats['date_col']}**（日期）· "
-                        f"**{hist_stats['visit_col']}**（访问量）· "
-                        f"变异系数 **{hist_stats['cv_pct']:.1f}%** · "
-                        f"实验周期将按日均 **{hist_stats['mean_daily']:,.0f}** 计算"
-                    )
-
-                    daily_series = hist_stats["daily_series"]
-                    fig, ax = plt.subplots(figsize=(8, 3))
-                    ax.plot(
-                        range(len(daily_series)),
-                        daily_series.values,
-                        color="#4C78A8",
-                        linewidth=1.5,
-                    )
-                    ax.axhline(
-                        hist_stats["mean_daily"],
-                        color="#F58518",
-                        linestyle="--",
-                        linewidth=1,
-                        label="日均",
-                    )
-                    ax.fill_between(
-                        range(len(daily_series)),
-                        hist_stats["mean_daily"] - hist_stats["std_daily"],
-                        hist_stats["mean_daily"] + hist_stats["std_daily"],
-                        alpha=0.15,
-                        color="#F58518",
-                        label="±1 标准差",
-                    )
-                    ax.set_xlabel("历史天数序号")
-                    ax.set_ylabel("访问量")
-                    ax.set_title("历史日访问量及波动")
-                    ax.legend(loc="upper right", fontsize=8)
-                    ax.grid(True, alpha=0.3)
-                    fig.tight_layout()
-                    st.pyplot(fig)
-                    plt.close(fig)
-                except ValueError as e:
-                    st.error(str(e))
-                except Exception as e:
-                    st.error(f"解析 CSV 失败：{e}")
+            if traffic_source == "手动输入预估流量":
+                daily_traffic = st.number_input(
+                    "预估平均每天流量（人/次）",
+                    min_value=1,
+                    value=int(saved_daily) if saved_daily else 10000,
+                    step=1000,
+                    key="daily_traffic_input",
+                )
+                if daily_traffic:
+                    sr = st.session_state.get("sample_result") or {}
+                    if sr:
+                        sr["daily_traffic"] = daily_traffic
+                        st.session_state.sample_result = sr
             else:
-                st.caption("请上传 CSV 后再计算实验周期。")
+                st.caption("上传历史数据（含日期和访问量），自动计算日均流量。")
+                traffic_csv = st.file_uploader(
+                    "上传流量 CSV",
+                    type=["csv"],
+                    key="traffic_history_csv",
+                    label_visibility="collapsed",
+                )
+                if traffic_csv is not None:
+                    try:
+                        hist_df = pd.read_csv(traffic_csv)
+                        hist_stats = analyze_traffic_history_csv(hist_df)
+                        st.session_state.traffic_history_stats = hist_stats
+                        daily_traffic = hist_stats["mean_daily"]
+
+                        c1, c2, c3, c4 = st.columns(4)
+                        c1.metric("统计天数", f"{hist_stats['n_days']} 天")
+                        c2.metric("日均流量", f"{hist_stats['mean_daily']:,.0f}")
+                        c3.metric(
+                            "波动范围",
+                            f"{hist_stats['min_daily']:,.0f} ~ {hist_stats['max_daily']:,.0f}",
+                        )
+                        c4.metric("标准差", f"{hist_stats['std_daily']:,.1f}")
+
+                        st.caption(
+                            f"识别列：**{hist_stats['date_col']}**（日期）· "
+                            f"**{hist_stats['visit_col']}**（访问量）· "
+                            f"变异系数 **{hist_stats['cv_pct']:.1f}%** · "
+                            f"实验周期将按日均 **{hist_stats['mean_daily']:,.0f}** 计算"
+                        )
+
+                        daily_series = hist_stats["daily_series"]
+                        plot_style.configure_matplotlib_cjk()
+                        fig, ax = plt.subplots(figsize=(8, 3))
+                        ax.plot(
+                            range(len(daily_series)),
+                            daily_series.values,
+                            color="#4C78A8",
+                            linewidth=1.5,
+                        )
+                        ax.axhline(
+                            hist_stats["mean_daily"],
+                            color="#F58518",
+                            linestyle="--",
+                            linewidth=1,
+                            label="日均",
+                        )
+                        ax.fill_between(
+                            range(len(daily_series)),
+                            hist_stats["mean_daily"] - hist_stats["std_daily"],
+                            hist_stats["mean_daily"] + hist_stats["std_daily"],
+                            alpha=0.15,
+                            color="#F58518",
+                            label="±1 标准差",
+                        )
+                        ax.set_xlabel("历史天数序号")
+                        ax.set_ylabel("访问量")
+                        ax.set_title("历史日访问量及波动")
+                        ax.legend(loc="upper right", fontsize=8)
+                        ax.grid(True, alpha=0.3)
+                        fig.tight_layout()
+                        st.pyplot(fig)
+                        plt.close(fig)
+                    except ValueError as e:
+                        st.error(str(e))
+                    except Exception as e:
+                        st.error(f"解析 CSV 失败：{e}")
+                else:
+                    st.caption("请上传 CSV 后再计算实验周期。")
+
+        # 缓存上次结果
+        prev = st.session_state.get("sample_result") or {}
 
         if st.button("计算实验周期", type="secondary", key="btn_calc_duration"):
             if total_sample is None:
@@ -749,24 +795,29 @@ def render_sample_calculator():
                 else:
                     st.warning("请先上传历史流量 CSV，并确保数据可解析。")
             else:
+                # 考虑流量占比
+                effective_daily = daily_traffic * traffic_pct / 100.0
                 experiment_days, raw_days = calc_experiment_duration(
-                    total_sample, daily_traffic
+                    total_sample, effective_daily
                 )
                 sample = dict(st.session_state.get("sample_result") or {})
                 sample["experiment_days"] = experiment_days
                 sample["raw_experiment_days"] = raw_days
                 sample["daily_traffic"] = daily_traffic
-
+                sample["traffic_pct"] = traffic_pct
                 sample["total_sample"] = total_sample
                 st.session_state.sample_result = sample
                 ceil_raw = math.ceil(raw_days)
-                d1, d2, d3 = st.columns(3)
-                d1.metric("总样本量", f"{total_sample:,}")
-                d2.metric("按流量折算", f"{raw_days:.1f} 天")
-                d3.metric(
-                    "建议实验周期",
-                    f"{experiment_days} 天",
-                    help=EXPERIMENT_DURATION_HELP,
+
+                st.caption(
+                    f"{total_sample:,} ÷（{daily_traffic:,.0f} × {traffic_pct}%）"
+                    f" = {raw_days:.1f} 天 → max({ceil_raw}, 7) = **{experiment_days} 天**"
+                )
+
+                st.markdown(
+                    f'<span style="font-size:0.85rem;color:#64748B;">📅 建议实验周期 </span>'
+                    f'<span style="font-size:1.6rem;font-weight:700;color:#0369A1;">{experiment_days} 天</span>',
+                    unsafe_allow_html=True,
                 )
                 if ceil_raw > 7:
                     st.info(
@@ -777,6 +828,20 @@ def render_sample_calculator():
                         f"按流量折算仅约 **{ceil_raw}** 天，已按最短 **7 天** 建议。"
                         f" {EXPERIMENT_DURATION_HELP}"
                     )
+        elif prev.get("experiment_days"):
+            # 参数未变，直接显示缓存结果
+            raw_days = prev.get("raw_experiment_days", prev["experiment_days"])
+            experiment_days = prev["experiment_days"]
+            ceil_raw = math.ceil(raw_days)
+            st.caption(
+                f"{prev.get('total_sample', '—'):,} ÷（{prev['daily_traffic']:,.0f} × {prev['traffic_pct']}%）"
+                f" = {raw_days:.1f} 天 → max({ceil_raw}, 7) = **{experiment_days} 天**"
+            )
+            st.markdown(
+                f'<span style="font-size:0.85rem;color:#64748B;">📅 建议实验周期 </span>'
+                f'<span style="font-size:1.6rem;font-weight:700;color:#0369A1;">{experiment_days} 天</span>',
+                unsafe_allow_html=True,
+            )
 
 
 def _unit_column_name(experiment_unit: str) -> str:
@@ -866,6 +931,10 @@ def _render_split_basic_config() -> Tuple[str, str, str]:
 
     unit_labels = [label for _, label in EXPERIMENT_UNITS]
     unit_keys = [key for key, _ in EXPERIMENT_UNITS]
+    # 兜底：旧 session 可能存了 key 值而非 label，先修正
+    old = st.session_state.get("split_experiment_unit", "")
+    if old not in unit_labels:
+        st.session_state.split_experiment_unit = unit_labels[0]
     unit_choice = st.radio(
         "实验单位",
         unit_labels,
@@ -1574,7 +1643,8 @@ def _render_persistence_sidebar():
     """侧边栏：实验存档（保存/加载）。"""
     from persistence import delete_experiment, list_experiments, load_experiment, save_experiment
 
-    with st.sidebar.expander("💾 实验存档", expanded=False):
+    has_saved = bool(list_experiments())
+    with st.sidebar.expander("💾 实验存档", expanded=not has_saved):
         name = st.text_input("实验名称", key="persist_exp_name", placeholder="输入名称后保存")
         desc = st.text_input("备注（可选）", key="persist_exp_desc", placeholder="例如：推荐算法 v2 AB测试")
         col1, col2 = st.columns(2)
@@ -1637,7 +1707,193 @@ def render_app():
     render_workflow_scroll_to_top_if_needed()
 
 
+def render_experiment_management():
+    """实验管理页面：列表、搜索、对比、状态管理。"""
+    from persistence import (
+        list_experiments, load_experiment, delete_experiment,
+        search_experiments, set_experiment_status, get_experiment_stats,
+        compare_experiments, get_events_count, get_events_user_count,
+        save_experiment,
+    )
+
+    st.markdown("### 实验管理")
+
+    # 返回按钮
+    if st.button("← 返回 A/B 平台", key="back_to_app"):
+        st.session_state.page = "app"
+        st.rerun()
+
+    # — 快速保存 —
+    with st.expander("💾 保存当前实验配置", expanded=False):
+        save_name = st.text_input("实验名称", key="mgmt_save_name", placeholder="输入名称后保存")
+        save_desc = st.text_input("备注（可选）", key="mgmt_save_desc", placeholder="例如：推荐算法 v2 AB测试")
+        if st.button("💾 保存", disabled=not save_name, key="mgmt_save_btn"):
+            exp_id = save_experiment(save_name, save_desc)
+            st.success(f"已保存 (ID: {exp_id})")
+            st.rerun()
+
+    st.markdown("---")
+
+    # 统计概览
+    stats = get_experiment_stats()
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        st.metric("总实验数", sum(stats.values()))
+    with c2:
+        st.metric("运行中", stats.get("active", 0))
+    with c3:
+        st.metric("已暂停", stats.get("paused", 0))
+    with c4:
+        st.metric("已完成", stats.get("completed", 0))
+
+    st.markdown("---")
+
+    # 搜索
+    query = st.text_input("🔍 搜索实验（名称/描述）", key="exp_mgmt_search", placeholder="输入关键词筛选...")
+    experiments = search_experiments(query) if query else list_experiments()
+
+    if not experiments:
+        st.info("暂无实验记录。在 A/B 平台侧边栏「实验存档」中保存实验配置即可。")
+        return
+
+    # 实验列表
+    st.caption(f"共 {len(experiments)} 个实验")
+    for e in experiments:
+        exp_id = e["id"]
+        events_count = get_events_count(exp_id)
+        users_count = get_events_user_count(exp_id)
+
+        status_icon = {"active": "🟢", "paused": "🟡", "completed": "⚫"}.get(e["status"], "⚪")
+        status_label = {"active": "运行中", "paused": "已暂停", "completed": "已完成"}.get(e["status"], "未知")
+
+        with st.expander(
+            f"{status_icon} #{exp_id} {e['name']} — {status_label} "
+            f"({e['updated_at'][:10]}) | 事件: {events_count} | 用户: {users_count}",
+            expanded=False,
+        ):
+            st.caption(f"描述：{e['description'] or '（无）'}")
+            st.caption(f"创建：{e['created_at'][:19]} | 更新：{e['updated_at'][:19]}")
+
+            c1, c2, c3, c4 = st.columns(4)
+            with c1:
+                if st.button("📂 加载实验", key=f"mgmt_load_{exp_id}",
+                             help="加载实验配置到当前工作区"):
+                    if load_experiment(exp_id):
+                        st.session_state._live_experiment_id = exp_id
+                        st.session_state.page = "app"
+                        st.success(f"已加载实验 #{exp_id}")
+                        st.rerun()
+                    else:
+                        st.error("加载失败")
+            with c2:
+                status_opts = ["active", "paused", "completed"]
+                cur_idx = status_opts.index(e["status"]) if e["status"] in status_opts else 0
+                new_status = st.selectbox(
+                    "状态", status_opts, index=cur_idx,
+                    format_func=lambda s: {"active": "运行中", "paused": "已暂停", "completed": "已完成"}[s],
+                    key=f"mgmt_status_{exp_id}",
+                )
+                if new_status != e["status"]:
+                    set_experiment_status(exp_id, new_status)
+                    st.rerun()
+            with c3:
+                if st.button("🔗 API 信息", key=f"mgmt_api_{exp_id}"):
+                    st.session_state._mgmt_show_api = exp_id
+                    st.rerun()
+            with c4:
+                if st.button("🗑 删除", key=f"mgmt_delete_{exp_id}"):
+                    st.session_state._mgmt_confirm_delete = exp_id
+                    st.rerun()
+
+            # 删除确认
+            if st.session_state.get("_mgmt_confirm_delete") == exp_id:
+                st.error(f"确认删除实验 #{exp_id}「{e['name']}」？此操作不可撤销。")
+                dc1, dc2 = st.columns(2)
+                with dc1:
+                    if st.button("✅ 确认删除", key=f"mgmt_del_confirm_{exp_id}"):
+                        delete_experiment(exp_id)
+                        st.session_state.pop("_mgmt_confirm_delete", None)
+                        st.rerun()
+                with dc2:
+                    if st.button("↩ 取消", key=f"mgmt_del_cancel_{exp_id}"):
+                        st.session_state.pop("_mgmt_confirm_delete", None)
+                        st.rerun()
+
+            # API 使用说明
+            if st.session_state.get("_mgmt_show_api") == exp_id:
+                st.markdown("##### API 使用说明")
+                st.caption("在你的应用中调用以下 API 实现实时分流和数据上报：")
+                st.code(
+                    f"# 1. 用户分流（应用启动/页面加载时调用）\n"
+                    f"POST http://localhost:8502/api/assign\n"
+                    f'Content-Type: application/json\n\n'
+                    f'{{\n'
+                    f'  "experiment_id": {exp_id},\n'
+                    f'  "user_id": "user_123"\n'
+                    f'}}\n\n'
+                    f'# 响应示例\n'
+                    f'{{\n'
+                    f'  "experiment_id": {exp_id},\n'
+                    f'  "user_id": "user_123",\n'
+                    f'  "variant": "B 实验组",\n'
+                    f'  "variant_index": 1\n'
+                    f'}}\n\n'
+                    f'# 2. 上报事件/指标（用户行为触发时调用）\n'
+                    f"POST http://localhost:8502/api/events\n"
+                    f'Content-Type: application/json\n\n'
+                    f'{{\n'
+                    f'  "experiment_id": {exp_id},\n'
+                    f'  "user_id": "user_123",\n'
+                    f'  "variant": "B 实验组",\n'
+                    f'  "event_name": "conversion",\n'
+                    f'  "event_value": 1\n'
+                    f'}}',
+                    language="json",
+                )
+                if st.button("关闭", key=f"mgmt_api_close_{exp_id}"):
+                    st.session_state.pop("_mgmt_show_api", None)
+                    st.rerun()
+
+    # 实验对比
+    st.markdown("---")
+    st.markdown("##### 实验对比")
+    exp_opts = {f"#{e['id']} {e['name']}": e["id"] for e in experiments}
+    if len(exp_opts) >= 2:
+        cc1, cc2 = st.columns(2)
+        with cc1:
+            sel_a = st.selectbox("实验 A", list(exp_opts.keys()), key="cmp_exp_a")
+        with cc2:
+            sel_b = st.selectbox("实验 B", list(exp_opts.keys()),
+                                 index=min(1, len(exp_opts) - 1), key="cmp_exp_b")
+        if st.button("对比", key="cmp_btn"):
+            comparison = compare_experiments(exp_opts[sel_a], exp_opts[sel_b])
+            ca, cb = comparison["a"], comparison["b"]
+            if ca and cb:
+                rows = [
+                    ("名称", ca["name"], cb["name"]),
+                    ("状态", ca["status"], cb["status"]),
+                    ("创建时间", ca["created_at"][:19], cb["created_at"][:19]),
+                    ("事件数", str(comparison["events_a"]), str(comparison["events_b"])),
+                    ("用户数", str(comparison["users_a"]), str(comparison["users_b"])),
+                ]
+                st.dataframe(
+                    pd.DataFrame(rows, columns=["维度", sel_a, sel_b]),
+                    use_container_width=True, hide_index=True,
+                )
+            else:
+                st.error("无法加载对比实验。")
+    else:
+        st.caption("需要至少 2 个实验才能对比。")
+
+
 if st.session_state.page == "welcome":
     render_welcome()
+elif st.session_state.page == "experiments":
+    # 独立页（返回流程页）
+    with st.sidebar:
+        if st.button("← 返回流程页", key="sidebar_back_app"):
+            st.session_state.page = "app"
+            st.rerun()
+    render_experiment_management()
 else:
     render_app()

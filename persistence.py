@@ -98,6 +98,19 @@ def init_db():
                 guardrail_results_json TEXT,
                 FOREIGN KEY (experiment_id) REFERENCES experiments(id)
             );
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                experiment_id INTEGER NOT NULL,
+                user_id TEXT NOT NULL,
+                variant TEXT NOT NULL,
+                event_name TEXT NOT NULL,
+                event_value REAL,
+                timestamp TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_events_exp_id
+            ON events(experiment_id);
+            CREATE INDEX IF NOT EXISTS idx_events_exp_ts
+            ON events(experiment_id, timestamp);
         """)
         conn.commit()
 
@@ -275,3 +288,151 @@ def export_experiment_json(experiment_id: int) -> Optional[str]:
         "exported_at": datetime.datetime.now().isoformat(),
     }
     return json.dumps(data, ensure_ascii=False, default=str, indent=2)
+
+
+# ═══════════════════════════════════════════
+# 实时事件聚合（API 上报数据）
+# ═══════════════════════════════════════════
+
+
+def get_experiment_events_df(experiment_id: int) -> "pd.DataFrame":
+    """获取指定实验的全部上报事件，返回 DataFrame。"""
+    import pandas as pd
+    with _get_conn() as conn:
+        rows = conn.execute(
+            """SELECT user_id, variant, event_name, event_value, timestamp
+               FROM events WHERE experiment_id = ?
+               ORDER BY timestamp""",
+            (experiment_id,),
+        ).fetchall()
+    if not rows:
+        return pd.DataFrame(columns=["user_id", "variant", "event_name", "event_value", "timestamp"])
+    return pd.DataFrame([dict(r) for r in rows])
+
+
+def get_events_count(experiment_id: int) -> int:
+    """返回实验的事件总数。"""
+    with _get_conn() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) as cnt FROM events WHERE experiment_id = ?",
+            (experiment_id,),
+        ).fetchone()
+    return row["cnt"] if row else 0
+
+
+def get_events_user_count(experiment_id: int) -> int:
+    """返回实验的去重用户数。"""
+    with _get_conn() as conn:
+        row = conn.execute(
+            "SELECT COUNT(DISTINCT user_id) as cnt FROM events WHERE experiment_id = ?",
+            (experiment_id,),
+        ).fetchone()
+    return row["cnt"] if row else 0
+
+
+def aggregate_events_by_variant(experiment_id: int) -> Dict[str, Any]:
+    """按 variant + event_name 聚合事件，返回 {variant: {event_name: mean_value}}。"""
+    with _get_conn() as conn:
+        rows = conn.execute(
+            """SELECT variant, event_name,
+                      AVG(event_value) as avg_val,
+                      COUNT(*) as cnt,
+                      COUNT(DISTINCT user_id) as users
+               FROM events WHERE experiment_id = ? AND event_value IS NOT NULL
+               GROUP BY variant, event_name""",
+            (experiment_id,),
+        ).fetchall()
+    result: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        v = r["variant"]
+        if v not in result:
+            result[v] = {}
+        result[v][r["event_name"]] = {
+            "mean": r["avg_val"],
+            "count": r["cnt"],
+            "users": r["users"],
+        }
+    return result
+
+
+# ═══════════════════════════════════════════
+# 实验管理
+# ═══════════════════════════════════════════
+
+
+def set_experiment_status(experiment_id: int, status: str):
+    """更新实验状态：active / paused / completed。"""
+    with _get_conn() as conn:
+        conn.execute(
+            "UPDATE experiments SET status = ?, updated_at = ? WHERE id = ?",
+            (status, datetime.datetime.now().isoformat(), experiment_id),
+        )
+        conn.commit()
+
+
+def search_experiments(query: str) -> List[Dict[str, Any]]:
+    """按名称/描述模糊搜索实验。"""
+    with _get_conn() as conn:
+        rows = conn.execute(
+            """SELECT id, name, description, created_at, updated_at, status
+               FROM experiments
+               WHERE name LIKE ? OR description LIKE ?
+               ORDER BY updated_at DESC""",
+            (f"%{query}%", f"%{query}%"),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_experiment_stats() -> Dict[str, int]:
+    """实验统计：各状态数量。"""
+    with _get_conn() as conn:
+        rows = conn.execute(
+            "SELECT status, COUNT(*) as cnt FROM experiments GROUP BY status"
+        ).fetchall()
+    return {r["status"]: r["cnt"] for r in rows}
+
+
+def get_events_as_requests_df(experiment_id: int) -> "pd.DataFrame":
+    """将事件表转换为请求级 DataFrame（供灰度监控使用）。
+
+    每个事件变为一行，event_name 作为列名，event_value 作为列值。
+    同一 user_id + timestamp 的多个事件合并为一行。
+    """
+    import pandas as pd
+    with _get_conn() as conn:
+        rows = conn.execute(
+            """SELECT user_id, variant, event_name, event_value, timestamp
+               FROM events WHERE experiment_id = ?
+               ORDER BY timestamp""",
+            (experiment_id,),
+        ).fetchall()
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame([dict(r) for r in rows])
+    # 透视：event_name → 列
+    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+    pivot = df.pivot_table(
+        index=["user_id", "variant", "timestamp"],
+        columns="event_name",
+        values="event_value",
+        aggfunc="mean",
+    ).reset_index()
+    # 计算 timestamp_hour（与模拟数据格式一致）
+    min_ts = pivot["timestamp"].min()
+    pivot["timestamp_hour"] = (pivot["timestamp"] - min_ts).dt.total_seconds() / 3600.0
+    return pivot
+
+
+def compare_experiments(exp_id_a: int, exp_id_b: int) -> Dict[str, Any]:
+    """对比两个实验的基本信息。"""
+    with _get_conn() as conn:
+        a = conn.execute("SELECT * FROM experiments WHERE id = ?", (exp_id_a,)).fetchone()
+        b = conn.execute("SELECT * FROM experiments WHERE id = ?", (exp_id_b,)).fetchone()
+    return {
+        "a": dict(a) if a else None,
+        "b": dict(b) if b else None,
+        "events_a": get_events_count(exp_id_a),
+        "events_b": get_events_count(exp_id_b),
+        "users_a": get_events_user_count(exp_id_a),
+        "users_b": get_events_user_count(exp_id_b),
+    }

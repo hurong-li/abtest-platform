@@ -272,7 +272,7 @@ def _render_experiment_runtime_panel(
     elif not can_finish:
         st.warning("已达到实验周期，但累计分析未成功，请检查下方检验结果中的报错。")
     else:
-        st.success("已达到建议周期且分析完成，可点击 **「结束实验开始决策」** 锁定结果。")
+        st.success("已达到建议周期且分析完成，可点击 **「结束实验开始决策」** 锁定结果，或选择 **扩量** 增加样本量后再看。")
 
     st.markdown("---")
 
@@ -498,20 +498,25 @@ def generate_metric_dataset(
 
     ab_start_day = max(0, int(ab_start_day))
 
-    # 随机生成实验效应（用于模拟数据生成，不参与检验设定）
+    # 随机生成实验效应（正态分布，更接近真实：大部分实验效果温和）
     if core_type == "比例类":
         base = float(core.get("baseline_pct", 20.0)) / 100.0
         mde = float(core.get("mde_pp", 2.0)) / 100.0
-        effect = rng.uniform(-mde, mde * 1.5)
-        p_control, p_treatment = base, min(0.999, max(0.001, base + effect))
-        treatment_lift = p_treatment - p_control
+        # 正态分布，均值在 mde/3（轻微正向），裁剪到 ±mde
+        effect = float(np.random.normal(mde / 3, mde / 2))
+        effect = max(-mde, min(mde, effect))
+        p_control, p_treatment = base, max(0.001, min(0.999, base + effect))
     else:
         base = float(core.get("baseline_mean", 100.0))
         std = float(core.get("std", 15.0))
-        mde_pct = float(core.get("mde_abs", 5.0)) / max(base, 1e-6) * 100
-        effect_pct = rng.uniform(-mde_pct, mde_pct * 1.5)
-        p_control, p_treatment = base, base * (1 + effect_pct / 100.0)
-        treatment_lift = (p_treatment - p_control) / p_control if p_control else 0.0
+        mde_abs = float(core.get("mde_abs", 5.0))
+        mde_pct = mde_abs / max(base, 1e-6)
+        # 正态分布，均值在 mde_pct/3，裁剪到 ±mde_pct
+        effect_pct = float(np.random.normal(mde_pct / 3, mde_pct / 2))
+        effect_pct = max(-mde_pct, min(mde_pct, effect_pct))
+        p_control, p_treatment = base, base * (1 + effect_pct)
+    # 统一用相对提升（百分比）
+    treatment_lift = (p_treatment - p_control) / max(p_control, 1e-6)
 
     decision_name = decision_metric or core.get("name") or ""
     metrics_to_sim = list(core_metrics_list or [])
@@ -602,31 +607,43 @@ def _simulate_north_star_value(
     is_treatment: bool,
     treatment_lift: float,
 ) -> float:
-    """模拟用户级北极星指标，与核心指标效应同向但独立抽样。"""
+    """模拟用户级北极星指标。
+
+    北极星提升 = 核心指标相对提升 × 随机折扣（0.3~0.8），
+    通常小于核心指标提升，更符合真实情况。
+    """
     kind = _north_star_kind(north_star)
-    lift = treatment_lift * rng.uniform(0.25, 0.85) if is_treatment else 0.0
+    # 北极星相对提升 = 核心相对提升 × 噪声折扣
+    polaris_relative_lift = treatment_lift * rng.uniform(0.3, 0.8) if is_treatment else 0.0
 
     if kind == "rate":
+        # 率类：Beta 分布模拟用户个体概率，加提升后裁剪
         defaults = {"下单转化率": 0.15, "留存率": 0.42}
         base = defaults.get(north_star, 0.24)
-        prob = float(np.clip(base + lift, 0.001, 0.999))
-        return int(rng.random() < prob)
+        alpha = max(1, base * 20)
+        beta_param = max(1, (1 - base) * 20)
+        p_control = float(rng.beta(alpha, beta_param))
+        p_treatment = float(np.clip(p_control * (1 + polaris_relative_lift), 0.001, 0.999))
+        return int(rng.random() < p_treatment)
 
     if kind == "user_count":
-        # 用户级 0/1：该用户本月是否活跃；趋势图对 cohort 求和得到活跃人数
         base = 0.42
-        prob = float(np.clip(base + lift, 0.001, 0.999))
-        return int(rng.random() < prob)
+        p_control = float(rng.beta(max(1, base * 20), max(1, (1 - base) * 20)))
+        p_treatment = float(np.clip(p_control * (1 + polaris_relative_lift), 0.001, 0.999))
+        return int(rng.random() < p_treatment)
 
     if kind == "volume":
+        # 财务类：lognormal，正偏态，降低方差避免日间剧烈波动
         base = 680.0
-        mu = max(1.0, base * (1.0 + lift))
-        return float(rng.lognormal(mean=np.log(mu), sigma=0.45))
+        sigma = 0.20
+        mu_treatment = base * (1 + polaris_relative_lift)
+        return float(rng.lognormal(mean=np.log(max(1, mu_treatment)), sigma=sigma))
 
+    # count 类
     defaults = {"页面浏览量": 95.0, "核心功能使用次数": 7.0}
     base = defaults.get(north_star, 10.0)
-    mu = max(0.1, base * (1.0 + lift))
-    return float(rng.poisson(mu))
+    mu_treatment = base * (1 + polaris_relative_lift)
+    return float(max(0.0, rng.normal(mu_treatment, mu_treatment * 0.15)))
 
 
 def generate_guardrail_summaries(
@@ -644,8 +661,11 @@ def generate_guardrail_summaries(
     rows_out: List[Dict[str, str]] = []
     for gi, name in enumerate(guard_names):
         rng = np.random.default_rng(seed + 1000 + gi * 31 + int(traffic_pct) * 7)
-        base = float(rng.uniform(0.08, 0.22))
-        drift = float(rng.uniform(-0.04, 0.06))
+        # 护栏基线：1%-5%（错误率/崩溃率通常很低）
+        base = float(rng.uniform(0.01, 0.05))
+        # 漂移：正态分布、均值微负（实验倾向于略好），裁剪到 [-3%, +8%]
+        drift = float(rng.normal(-0.005, 0.02))
+        drift = max(-0.03, min(0.08, drift))
         p_control = base
         p_treatment = float(np.clip(base + drift, 0.001, 0.999))
 
@@ -1019,19 +1039,18 @@ def _render_analysis_results(result: AbAnalysisResult):
     if "ab_cuped_enabled" not in st.session_state:
         st.session_state.ab_cuped_enabled = True
 
-    c1, c2, c3 = st.columns(3)
-    c1.metric(f"对照组 · {result.metric_name}", f"{result.control_value:.2f}{unit}")
-    c2.metric(f"实验组 · {result.metric_name}", f"{result.treatment_value:.2f}{unit}")
-    c3.metric("样本量", f"{result.n_control:,} / {result.n_treatment:,}")
-
     ci_pct = int((1 - result.alpha) * 100)
-    c4, c5, c6 = st.columns(3)
-    c4.metric("绝对差异", f"{result.abs_diff:+.2f}{diff_unit}")
-    c5.metric("相对差异", f"{result.rel_diff_pct:+.2f}%")
-    c6.metric("p 值", f"{result.p_value:.4f}")
     ci_label = format_diff_ci_range(result.ci_low, result.ci_high, is_prop=is_prop)
-    ci_col, _ = st.columns([2, 3])
-    ci_col.metric(f"{ci_pct}% 置信区间（差值）", ci_label)
+    rows = [
+        {"指标": f"对照组 · {result.metric_name}", "值": f"{result.control_value:.2f}{unit}"},
+        {"指标": f"实验组 · {result.metric_name}", "值": f"{result.treatment_value:.2f}{unit}"},
+        {"指标": "样本量", "值": f"{result.n_control:,} / {result.n_treatment:,}"},
+        {"指标": "绝对差异", "值": f"{result.abs_diff:+.2f}{diff_unit}"},
+        {"指标": "相对差异", "值": f"{result.rel_diff_pct:+.2f}%"},
+        {"指标": "p 值", "值": f"{result.p_value:.4f}"},
+        {"指标": f"{ci_pct}% 置信区间（差值）", "值": ci_label},
+    ]
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
     st.caption(
         f"对照组 {ci_pct}% CI：{result.control_ci_low:.2f}{unit} ~ {result.control_ci_high:.2f}{unit} · "
         f"实验组 {ci_pct}% CI：{result.treatment_ci_low:.2f}{unit} ~ {result.treatment_ci_high:.2f}{unit}"
@@ -1287,31 +1306,41 @@ def _render_ab_traffic_overview(ab_experiment: Dict[str, Any], split_rows: List[
         treatment_pct = int(round(float(plan.get("treatment_pct", 20))))
         control_pct = int(round(float(plan.get("control_pct", 20))))
         holdout_pct = int(round(float(plan.get("holdout_pct", 0))))
-        st.markdown(
-            f"计划流量实验组 {treatment_pct}% / 对照组 {control_pct}% / 不参与 {holdout_pct}%"
-        )
         ap = plan.get("actual_pct", {})
-        c1, c2, c3 = st.columns(3)
-        c1.metric("实验组（实际）", f"{ap.get('实验组', 0):.1f}%")
-        c2.metric("对照组（实际）", f"{ap.get('对照组', 0):.1f}%")
-        c3.metric("不参与（实际）", f"{ap.get('不参与实验', 0):.1f}%")
+        flow_rows = [
+            {"分组": "实验组", "计划流量": f"{treatment_pct}%",
+             "实际流量": f"{ap.get('实验组', 0):.1f}%"},
+            {"分组": "对照组", "计划流量": f"{control_pct}%",
+             "实际流量": f"{ap.get('对照组', 0):.1f}%"},
+            {"分组": "未分流用户", "计划流量": f"{holdout_pct}%",
+             "实际流量": f"{ap.get('不参与实验', 0):.1f}%"},
+        ]
+        st.dataframe(pd.DataFrame(flow_rows), use_container_width=True, hide_index=True)
         exp_rows = _split_experiment_rows(split_rows)
         n_pool = int(ab_experiment.get("n_users") or len(split_rows))
         planned = ab_experiment.get("planned_total_sample") or planned_total_sample(
             st.session_state.get("sample_result")
         )
         if exp_rows:
-            st.caption(
-                f"全量用户池 **{n_pool:,}** 人 · 进实验 **{len(exp_rows):,}** 人"
-                + (f" · 规划总样本 **{planned:,}**" if planned else "")
-                + "（无缝衔接下总样本 = 规划样本 ÷ 进实验流量占比）。"
-            )
+            in_exp = len(exp_rows)
+            stats_rows = [
+                {"指标": "全量用户池", "值": f"{n_pool:,} 人"},
+                {"指标": "进入实验用户", "值": f"{in_exp:,} 人（实验组+对照组）"},
+            ]
+            if planned:
+                pct_decimal = (treatment_pct + control_pct) / 100.0 if (treatment_pct + control_pct) > 0 else 0.4
+                stats_rows.append({"指标": "目标样本量 ¹", "值": f"{planned:,} 人"})
+            st.dataframe(pd.DataFrame(stats_rows), use_container_width=True, hide_index=True)
+            if planned:
+                st.markdown(
+                    f"<small>¹ 由于仅 {treatment_pct + control_pct}% 流量进入实验，"
+                    f"实际需要的全量用户数 = 目标样本量 ÷ {pct_decimal:.1f} = "
+                    f"{int(planned / pct_decimal) if pct_decimal > 0 else planned:,} 人</small>",
+                    unsafe_allow_html=True,
+                )
     else:
         control_pct = float(plan.get("control_pct", 50.0))
         treatment_pct = float(plan.get("treatment_pct", 50.0))
-        st.markdown(
-            f"计划流量实验组 {treatment_pct:.0f}% / 对照组 {control_pct:.0f}%"
-        )
         exp_rows = _split_experiment_rows(split_rows)
         n = len(exp_rows)
         if n:
@@ -1324,12 +1353,13 @@ def _render_ab_traffic_overview(ab_experiment: Dict[str, Any], split_rows: List[
             n_t = n_c = 0
             act_t = float(ap.get("实验组", treatment_pct))
             act_c = float(ap.get("对照组", control_pct))
-        c1, c2, c3 = st.columns(3)
-        c1.metric("实验组（实际）", f"{act_t:.1f}%")
-        c2.metric("对照组（实际）", f"{act_c:.1f}%")
-        c3.metric("入组用户", f"{n:,}" if n else "—")
+        flow_rows = [
+            {"分组": "实验组", "计划流量": f"{treatment_pct:.0f}%", "实际流量": f"{act_t:.1f}%"},
+            {"分组": "对照组", "计划流量": f"{control_pct:.0f}%", "实际流量": f"{act_c:.1f}%"},
+        ]
+        st.dataframe(pd.DataFrame(flow_rows), use_container_width=True, hide_index=True)
         if n:
-            st.caption(f"实验组 **{n_t:,}** 人 · 对照组 **{n_c:,}** 人（全量用户参与 A/B，无 holdout）")
+            st.caption(f"入组用户 **{n:,}** 人（实验组 {n_t:,} · 对照组 {n_c:,}）")
 
 
 def _render_seamless_traffic_controls(
@@ -1424,23 +1454,35 @@ def render_ab_experiment_simulation(ab_experiment: Dict[str, Any]):
                 )
                 target_days = adjusted
 
+    # 决策指标
+    st.markdown("##### 决策指标")
+    st.info(f"**{core_name}**（{core_type}）")
+
+    # 数据来源
     st.markdown("##### 数据来源")
-    st.caption(
-        f"决策指标：**{core_name}**（{core_type}）· 配置种子或上传 CSV 后，"
-        "在 **实验运行** 中推进天数；检验结果随累计样本自动更新。"
-    )
+    st.caption("在「实验运行」中推进天数，检验结果随累计样本自动更新。")
 
     ds: DataSource = resolve_data_source()
 
     north_name = st.session_state.get("north_star") or sample.get("north_star") or ""
 
+    sources = ["生成模拟数据", "上传 CSV", "实时接入"]
+    cur_label = ds.label()
+    default_idx = 0 if cur_label == "生成模拟数据" else (1 if cur_label == "上传 CSV" else 2)
     st.radio(
         "数据来源",
-        ["生成模拟数据", "上传 CSV"],
+        sources,
         horizontal=True,
         key="ab_sim_data_source",
-        index=0 if ds.label() == "生成模拟数据" else 1,
+        index=default_idx,
     )
+    # — 共享 CSV 上传（仅上传 CSV 模式）—
+    if st.session_state.get("ab_sim_data_source") == "上传 CSV":
+        with st.expander("📎 上传全量数据 CSV（可选，所有阶段共享）", expanded=False):
+            from data_loader import render_shared_uploader
+            shared_df = render_shared_uploader("ab")
+            if shared_df is not None:
+                st.session_state.ab_metric_data = shared_df
 
     ds.render_controls(
         split_rows=split_rows,

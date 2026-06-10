@@ -15,7 +15,6 @@ from ab_inference import (
     method_options,
     recommend_method,
 )
-from ab_stats import calc_sample_size_mean, calc_sample_size_proportion
 from guardrail_config import (
     BOUND_ONE_SIDED_WORSE,
     BOUND_TWO_SIDED,
@@ -539,7 +538,7 @@ def _render_inference_option_picker(
         rec = is_recommended(opt)
         is_current = opt == current
         prefix = "✓ " if is_current else ""
-        suffix = " 推荐" if rec else ""
+        suffix = " ☑️推荐" if rec else ""
         btn_type = "primary" if is_current else "secondary"
         if st.button(
             f"{prefix}{lb}{suffix}",
@@ -612,7 +611,7 @@ def _render_type_select(
 
     def fmt(k: str) -> str:
         label = _type_option_label(k)
-        return f"{label}  ✓推荐" if k == recommended else f"  {label}"
+        return f"{label}  ☑️推荐" if k == recommended else f"  {label}"
 
     picked = st.selectbox(
         "指标类型",
@@ -645,7 +644,7 @@ def _render_method_select(
 
     def fmt(mid: str) -> str:
         label = method_label(picked_type, mid)
-        return f"{label}  ✓推荐" if mid == recommended else f"  {label}"
+        return f"{label}  ☑️推荐" if mid == recommended else f"  {label}"
 
     st.selectbox(
         "统计检验方法",
@@ -662,45 +661,46 @@ def render_core_metric_gray_thresholds(core_list):
     """核心指标灰度下跌告警阈值配置（每个指标独立设置）。"""
     if not core_list:
         return
-    st.markdown("##### 核心指标 · 灰度下跌告警")
     st.info(
         "灰度测试期间仅做阈值比较（不做统计检验）。"
         "若核心指标下跌超过阈值，触发告警/回滚。每个指标可独立设置。"
     )
-    with st.expander("核心指标阈值配置", expanded=False):
-        for name in core_list:
-            mk = f"gray_t_mode_{name}"
-            vk = f"gray_t_value_{name}"
-            if mk not in st.session_state:
-                st.session_state[mk] = "相对下跌 (%)"
-            if vk not in st.session_state:
-                st.session_state[vk] = 10.0
+    # 初始化默认值
+    for name in core_list:
+        mk = f"gray_t_mode_{name}"
+        vk = f"gray_t_value_{name}"
+        if mk not in st.session_state:
+            st.session_state[mk] = "相对下跌 (%)"
+        if vk not in st.session_state:
+            st.session_state[vk] = 10.0
 
-        for name in core_list:
-            with st.container(border=True):
-                c0, c1, c2 = st.columns([1.5, 1.2, 1.5])
-                with c0:
-                    st.caption(f"**{name}**")
-                with c1:
-                    st.radio(
-                        "类型", ["相对下跌 (%)", "绝对下跌"],
-                        horizontal=True, key=f"gray_t_mode_{name}", label_visibility="collapsed",
+    # 渲染每项配置
+    for name in core_list:
+        with st.container(border=True):
+            c0, c1, c2 = st.columns([1.5, 1.2, 1.5])
+            with c0:
+                st.caption(f"**{name}**")
+            with c1:
+                st.radio(
+                    "类型", ["相对下跌 (%)", "绝对下跌"],
+                    horizontal=True, key=f"gray_t_mode_{name}",
+                    label_visibility="collapsed",
+                )
+            with c2:
+                mode = str(st.session_state.get(f"gray_t_mode_{name}", "相对下跌 (%)"))
+                raw = float(st.session_state.get(f"gray_t_value_{name}", 10.0))
+                if mode == "相对下跌 (%)":
+                    st.number_input(
+                        "阈值 (%)", 0.1, 100.0, value=max(0.1, raw),
+                        step=0.5, format="%.1f", key=f"gray_t_value_{name}",
+                        label_visibility="collapsed",
                     )
-                with c2:
-                    mode = str(st.session_state.get(f"gray_t_mode_{name}", "相对下跌 (%)"))
-                    raw = float(st.session_state.get(f"gray_t_value_{name}", 10.0))
-                    if mode == "相对下跌 (%)":
-                        st.number_input(
-                            "阈值 (%)", 0.1, 100.0, value=max(0.1, raw),
-                            step=0.5, format="%.1f", key=f"gray_t_value_{name}",
-                            label_visibility="collapsed",
-                        )
-                    else:
-                        st.number_input(
-                            "阈值（绝对）", 0.01, value=max(0.01, raw),
-                            step=0.1, format="%.2f", key=f"gray_t_value_{name}",
-                            label_visibility="collapsed",
-                        )
+                else:
+                    st.number_input(
+                        "阈值（绝对）", 0.01, value=max(0.01, raw),
+                        step=0.1, format="%.2f", key=f"gray_t_value_{name}",
+                        label_visibility="collapsed",
+                    )
 
 
 
@@ -708,11 +708,9 @@ def render_core_metric_inference_settings(core_list: List[str]) -> None:
     if not core_list:
         return
 
-    st.markdown("##### 核心指标 · 统计检验方法")
     st.caption(
-        "指标类型默认按指标名称匹配；点击 ▼ 展开可选类型/方法，"
-        "推荐项以蓝色「推荐」显示在名称旁（字号与「决策」一致）。"
-        " 配置在保存指标后同步至 **统计检验** 步骤。",
+        "支持 6 种类型（比例/连续正态/连续偏态/计数/过分散计数/比率），"
+        "点击可手动切换类型/方法，推荐项标注「☑️推荐」。配置随指标同步至 **统计检验**。",
         unsafe_allow_html=True,
     )
     render_inference_method_map_help()
@@ -1127,37 +1125,36 @@ def render_guardrail_threshold_settings(guard_list: List[str]) -> None:
     )
 
     rules = ensure_guardrail_rules(guard_list, st.session_state.get("guardrail_rules"))
-    with st.expander("护栏指标阈值配置", expanded=False):
-        for i, name in enumerate(guard_list):
-            rule = rules.get(name, default_rule_for_metric(name))
-            with st.container(border=True):
-                c0, c1, c2, c3 = st.columns([1.5, 1.2, 1.2, 1.5])
-                with c0:
-                    st.caption(f"**{name}**")
-                with c1:
-                    st.radio(
-                        "边界", [BOUND_TWO_SIDED, BOUND_ONE_SIDED_WORSE],
-                        index=0 if rule.get("bound_type", BOUND_TWO_SIDED) == BOUND_TWO_SIDED else 1,
-                        key=f"gr_bound_{i}", horizontal=True, label_visibility="collapsed",
+    for i, name in enumerate(guard_list):
+        rule = rules.get(name, default_rule_for_metric(name))
+        with st.container(border=True):
+            c0, c1, c2, c3 = st.columns([1.5, 1.2, 1.2, 1.5])
+            with c0:
+                st.caption(f"**{name}**")
+            with c1:
+                st.radio(
+                    "边界", [BOUND_TWO_SIDED, BOUND_ONE_SIDED_WORSE],
+                    index=0 if rule.get("bound_type", BOUND_TWO_SIDED) == BOUND_TWO_SIDED else 1,
+                    key=f"gr_bound_{i}", horizontal=True, label_visibility="collapsed",
+                )
+            with c2:
+                st.radio(
+                    "类型", [MODE_ABSOLUTE_PP, MODE_RELATIVE_PCT],
+                    index=0 if rule.get("threshold_mode", MODE_ABSOLUTE_PP) == MODE_ABSOLUTE_PP else 1,
+                    key=f"gr_mode_{i}", horizontal=True, label_visibility="collapsed",
+                )
+            with c3:
+                cur_mode = st.session_state.get(f"gr_mode_{i}", MODE_ABSOLUTE_PP)
+                if cur_mode == MODE_ABSOLUTE_PP:
+                    st.number_input(
+                        "幅度 (pp)", 0.1, 100.0, value=float(rule.get("limit_pp", 5.0)),
+                        step=0.1, format="%.1f", key=f"gr_lim_pp_{i}", label_visibility="collapsed",
                     )
-                with c2:
-                    st.radio(
-                        "类型", [MODE_ABSOLUTE_PP, MODE_RELATIVE_PCT],
-                        index=0 if rule.get("threshold_mode", MODE_ABSOLUTE_PP) == MODE_ABSOLUTE_PP else 1,
-                        key=f"gr_mode_{i}", horizontal=True, label_visibility="collapsed",
+                else:
+                    st.number_input(
+                        "幅度 (%)", 0.1, 200.0, value=float(rule.get("limit_rel_pct", 20.0)),
+                        step=0.5, format="%.1f", key=f"gr_lim_rel_{i}", label_visibility="collapsed",
                     )
-                with c3:
-                    cur_mode = st.session_state.get(f"gr_mode_{i}", MODE_ABSOLUTE_PP)
-                    if cur_mode == MODE_ABSOLUTE_PP:
-                        st.number_input(
-                            "幅度 (pp)", 0.1, 100.0, value=float(rule.get("limit_pp", 5.0)),
-                            step=0.1, format="%.1f", key=f"gr_lim_pp_{i}", label_visibility="collapsed",
-                        )
-                    else:
-                        st.number_input(
-                            "幅度 (%)", 0.1, 200.0, value=float(rule.get("limit_rel_pct", 20.0)),
-                            step=0.5, format="%.1f", key=f"gr_lim_rel_{i}", label_visibility="collapsed",
-                        )
 
 
 def render_metrics_summary(*, use_saved_snapshot: bool = True) -> None:
@@ -1255,7 +1252,7 @@ def render_decision_metric_params():
     ensure_core_metric_inference_config(core_list)
 
     st.markdown("##### 决策指标统计参数（用于样本量计算）")
-    st.caption("从已选核心指标中指定一个作为实验决策指标，并填写计算样本量所需参数。")
+    st.caption("ℹ️ **从已选核心指标中指定一个作为实验决策指标，并填写计算样本量所需参数。**")
 
     decision_name = st.selectbox(
         "决策用核心指标",
@@ -1267,10 +1264,12 @@ def render_decision_metric_params():
 
     if core_type == "比例类":
         baseline_pct = st.number_input(
-            "基准转化率 (%)", 0.01, 99.99, 20.0, 0.1, format="%.2f", key="dec_baseline_pct"
+            "基准转化率 (%)", 0.01, 99.99, 20.0, 0.1, format="%.2f", key="dec_baseline_pct",
+            help="对照组的表现。",
         )
         mde_pp = st.number_input(
-            "最小可检测效应（百分点）", 0.01, 50.0, 5.0, 0.1, format="%.2f", key="dec_mde_pp"
+            "最小可检测效应（百分点）", 0.01, 50.0, 5.0, 0.1, format="%.2f", key="dec_mde_pp",
+            help="你希望实验能够检测出的最小提升（或下降）幅度。",
         )
         params = {
             "name": decision_name,
@@ -1285,10 +1284,12 @@ def render_decision_metric_params():
         }
     else:
         baseline_mean = st.number_input(
-            "基准均值", 0.01, value=100.0, step=1.0, key="dec_baseline_mean"
+            "基准均值", 0.01, value=100.0, step=1.0, key="dec_baseline_mean",
+            help="对照组的表现（均值）。",
         )
         mde_abs = st.number_input(
-            "最小可检测效应（绝对差值）", 0.01, value=5.0, step=0.5, key="dec_mde_abs"
+            "最小可检测效应（绝对差值）", 0.01, value=5.0, step=0.5, key="dec_mde_abs",
+            help="你希望实验能够检测出的最小变化幅度（绝对值）。",
         )
         std = st.number_input("预估标准差", 0.01, value=50.0, step=1.0, key="dec_std")
         params = {
@@ -1303,42 +1304,12 @@ def render_decision_metric_params():
             "std": std,
         }
 
-    preview_alpha, preview_power = 0.05, 0.80
-    n_preview = preview_core_sample_size(
-        core_type,
-        preview_alpha,
-        preview_power,
-        params["baseline_pct"],
-        params["mde_pp"],
-        params["baseline_mean"],
-        params["mde_abs"],
-        params["std"],
-    )
-    if n_preview:
-        st.info(f"预览（α=0.05，功效 80%）：每组约 **{n_preview:,}** 个样本。")
 
     if st.button("保存决策指标参数", key="save_decision_params", type="secondary"):
         st.session_state.core_metric = params
         st.success(f"已保存决策指标「{decision_name}」的参数。")
 
     return st.session_state.get("core_metric")
-
-
-def preview_core_sample_size(
-    core_type: str,
-    alpha: float,
-    power: float,
-    baseline_pct: float,
-    mde_pp: float,
-    baseline_mean: float,
-    mde_abs: float,
-    std: float,
-) -> Optional[int]:
-    if core_type == "比例类":
-        p = baseline_pct / 100.0
-        mde = mde_pp / 100.0
-        return calc_sample_size_proportion(p, mde, alpha, power)
-    return calc_sample_size_mean(std, mde_abs, alpha, power)
 
 
 def get_metrics_step_status() -> Tuple[bool, str]:
@@ -1373,8 +1344,12 @@ def render_metric_config():
     north = render_north_star_card()
     core_list = render_core_metrics_card()
     if core_list:
-        render_core_metric_inference_settings(core_list)
-        render_core_metric_gray_thresholds(core_list)
+        st.markdown("##### 核心指标配置")
+        tab1, tab2 = st.tabs(["统计检验方法", "灰度下跌告警"])
+        with tab1:
+            render_core_metric_inference_settings(core_list)
+        with tab2:
+            render_core_metric_gray_thresholds(core_list)
     guard_list = render_guardrail_metrics_card()
     if guard_list:
         render_guardrail_threshold_settings(guard_list)

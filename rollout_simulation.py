@@ -78,33 +78,7 @@ def change_type_reference_rows() -> List[Dict[str, str]]:
         )
     return rows
 
-# 基础风险系数 (http_5xx, p99, js, log_loss)，对照组使用全 0
-RISK_TABLE: Dict[str, Tuple[float, float, float, float]] = {
-    "前端样式/UI调整": (0.05, 0.02, 0.15, 0.00),
-    "前端逻辑变更（JS）": (0.10, 0.05, 0.70, 0.05),
-    "后端接口逻辑变更": (0.60, 0.50, 0.00, 0.10),
-    "数据库查询变更": (0.40, 0.80, 0.00, 0.05),
-    "依赖服务升级": (0.45, 0.45, 0.05, 0.25),
-    "配置变更": (0.25, 0.15, 0.05, 0.15),
-    "基础设施变更": (0.55, 0.60, 0.00, 0.20),
-    "内容/文案变更": (0.01, 0.00, 0.05, 0.00),
-    "机器学习模型更新": (0.15, 0.60, 0.02, 0.10),
-}
 
-METRIC_BASELINES = {
-    "HTTP 5xx 错误率": {"baseline": 0.0001, "max_delta": 0.005, "unit": "rate"},
-    "P99 响应时间": {"baseline": 50.0, "max_delta": 500.0, "unit": "latency_ms"},
-    "JS 异常率": {"baseline": 0.00005, "max_delta": 0.002, "unit": "rate"},
-    "日志丢失率": {"baseline": 0.00001, "max_delta": 0.001, "unit": "rate"},
-}
-
-# 阈值：低 / 中 / 高（与用户规格一致）
-THRESHOLDS = {
-    "HTTP 5xx 错误率": {"low": 0.0005, "high": 0.002, "unit": "rate"},
-    "P99 响应时间": {"low": 150.0, "high": 300.0, "unit": "latency_ms"},
-    "JS 异常率": {"low": 0.0001, "high": 0.0005, "unit": "rate"},
-    "日志丢失率": {"low": 0.00005, "high": 0.0002, "unit": "rate"},
-}
 
 # 按改动类型的 4 项技术指标 + 阈值 (low, high, unit)
 CHANGE_TYPE_METRICS: Dict[str, List[Tuple[str, float, float, str]]] = {
@@ -178,101 +152,84 @@ def get_metric_names_for(change_type: str) -> List[str]:
 
 # 每个改动类型下各指标的敏感系数（从用户规格）
 METRIC_SENSITIVITY: Dict[str, Dict[str, float]] = {
-    "前端样式/UI调整": {"资源加载失败率": 1.2, "JS 异常率": 1.2, "首屏时间": 1.5, "布局偏移CLS": 1.5},
-    "前端逻辑变更（JS）": {"JS 异常率": 1.4, "长任务占比": 1.2, "首屏可交互时间": 1.0, "API 错误率": 0.6},
-    "后端接口逻辑变更": {"P99 响应时间": 1.3, "HTTP 5xx 错误率": 1.5, "业务错误码率": 1.2, "日志丢失率": 0.5},
-    "数据库查询变更": {"慢查询占比": 1.5, "P99 响应时间": 1.3, "数据库连接数使用率": 1.0, "锁等待时间": 1.2},
-    "依赖服务升级": {"下游调用P99": 1.3, "下游超时率": 1.5, "下游错误率": 1.5, "熔断触发次数": 1.2},
-    "配置变更": {"P99 响应时间": 1.2, "配置错误率": 1.3, "业务指标突跳幅度": 1.5, "配置覆盖率": 1.0},
-    "基础设施变更": {"P99 响应时间": 1.2, "HTTP 5xx 错误率": 1.3, "CPU 使用率": 1.5, "内存使用率": 1.4},
-    "内容/文案变更": {"资源加载失败率": 1.3, "JS 异常率": 0.5, "渲染错误率": 1.5, "首屏时间": 1.2},
-    "机器学习模型更新": {"推理P99耗时": 1.5, "推理超时率": 1.3, "CPU 使用率": 1.4, "API 错误率": 1.4},
+    "前端样式/UI调整": {"资源加载失败率": 1.2, "JS 异常率": 0.7, "首屏时间": 1.5, "布局偏移CLS": 1.5},
+    "前端逻辑变更（JS）": {"JS 异常率": 1.5, "长任务占比": 1.2, "首屏可交互时间": 1.2, "API 错误率": 0.9},
+    "后端接口逻辑变更": {"P99 响应时间": 1.5, "HTTP 5xx 错误率": 1.3, "业务错误码率": 1.2, "日志丢失率": 0.7},
+    "数据库查询变更": {"慢查询占比": 1.5, "P99 响应时间": 1.5, "数据库连接数使用率": 1.2, "锁等待时间": 1.3},
+    "依赖服务升级": {"下游调用P99": 1.5, "下游超时率": 1.3, "下游错误率": 1.3, "熔断触发次数": 1.2},
+    "配置变更": {"P99 响应时间": 1.5, "配置错误率": 1.3, "业务指标突跳幅度": 1.2, "配置覆盖率": 1.0},
+    "基础设施变更": {"P99 响应时间": 1.3, "HTTP 5xx 错误率": 1.3, "CPU 使用率": 1.5, "内存使用率": 1.5},
+    "内容/文案变更": {"资源加载失败率": 0.8, "JS 异常率": 0.3, "渲染错误率": 1.5, "首屏时间": 0.8},
+    "机器学习模型更新": {"推理P99耗时": 1.5, "推理超时率": 1.3, "CPU 使用率": 1.2, "API 错误率": 1.4},
 }
 
 CSV_REQUIRED_COLUMNS = [
     "timestamp",
     "user_id",
     "variant",
-    "http_5xx",
-    "response_time_ms",
-    "js_error",
-    "log_loss",
 ]
 
 CODE_QUALITY_SCORE_INTRO = (
-    "评估该实验组改动的实现质量（0=风险最高，100=最稳健）。"
-    "灰度模拟中会与「改动类型」共同决定技术指标的波动幅度："
-    "分数越低，模拟的技术风险越高。各改动类型有专属的 4 项监控指标。"
+    "分数越低，灰度模拟中技术指标波动越大。"
+    "各改动类型有专属评分维度和 4 项监控指标。"
     "仅影响灰度阶段技术监控模拟，不改变 A/B 业务指标检验逻辑。"
 )
-CODE_QUALITY_SCORE_FORMULA = (
-    "计算：质量因子=(100-评分)/100，风险系数=改动类型基础风险×(1+质量因子)。"
-    "例：评分 80 → 质量因子 0.2 → 风险约为基础的 1.2 倍。"
-)
-CODE_QUALITY_SCORE_HELP = f"{CODE_QUALITY_SCORE_INTRO} {CODE_QUALITY_SCORE_FORMULA}"
-CODE_QUALITY_FORMULA_COLOR = "#175CD3"
 
+# 每种改动类型的评分定义
+CHANGE_TYPE_SCORE_CONFIG: Dict[str, Dict[str, Any]] = {
+    "前端样式/UI调整": {
+        "label": "代码质量评分",
+        "meaning": "CSS/HTML 整洁度、可维护性、规范遵守",
+        "default": 80,
+    },
+    "前端逻辑变更（JS）": {
+        "label": "代码质量评分",
+        "meaning": "JS 健壮性、错误处理、复杂度",
+        "default": 75,
+    },
+    "后端接口逻辑变更": {
+        "label": "代码质量评分",
+        "meaning": "测试覆盖率、异常处理、性能考量",
+        "default": 70,
+    },
+    "数据库查询变更": {
+        "label": "查询复杂度评分",
+        "meaning": "SQL 复杂度（关联表数、全表扫描、索引使用）",
+        "default": 60,
+    },
+    "依赖服务升级": {
+        "label": "兼容性风险评分",
+        "meaning": "升级破坏性变更程度、回退方案",
+        "default": 50,
+    },
+    "配置变更": {
+        "label": "配置影响评分",
+        "meaning": "影响范围（全局/局部）、重启需求、回滚难度",
+        "default": 30,
+    },
+    "基础设施变更": {
+        "label": "变更风险评分",
+        "meaning": "涉及节点比例、回滚复杂度、历史故障率",
+        "default": 40,
+    },
+    "内容/文案变更": {
+        "label": "内容风险评分",
+        "meaning": "法律合规风险、用户理解影响、错误严重性",
+        "default": 10,
+    },
+    "机器学习模型更新": {
+        "label": "模型风险评分",
+        "meaning": "离线评估效果、特征偏移、线上验证充分度",
+        "default": 35,
+    },
+}
 
-def code_quality_score_formula_html() -> str:
-    """计算说明 HTML（蓝色，用于页面展示；悬停 tooltip 不支持着色）。"""
-    return (
-        f'<p style="font-size:0.82rem;color:{CODE_QUALITY_FORMULA_COLOR};'
-        f'margin:0.15rem 0 0;line-height:1.5;">{CODE_QUALITY_SCORE_FORMULA}</p>'
+def get_score_config(change_type: str) -> Dict[str, Any]:
+    """获取指定改动类型的评分配置。"""
+    return CHANGE_TYPE_SCORE_CONFIG.get(
+        change_type,
+        {"label": "代码质量评分", "meaning": "代码实现质量", "default": 80},
     )
-
-
-def quality_factor(code_quality: float) -> float:
-    return max(0.0, min(1.0, (100.0 - float(code_quality)) / 100.0))
-
-
-def final_risk_coefficients(
-    change_type: str, code_quality: float, *, treatment: bool
-) -> Dict[str, float]:
-    if not treatment:
-        base = (0.0, 0.0, 0.0, 0.0)
-    else:
-        base = RISK_TABLE.get(change_type, RISK_TABLE["内容/文案变更"])
-    qf = quality_factor(code_quality)
-    mult = 1.0 + qf
-    return {
-        "http_5xx": base[0] * mult,
-        "p99": base[1] * mult,
-        "js": base[2] * mult,
-        "log_loss": base[3] * mult,
-    }
-
-
-def stratum_factor(stratum: Optional[str]) -> float:
-    if not stratum or stratum == "":
-        return 1.0
-    h = int(hashlib.md5(str(stratum).encode("utf-8")).hexdigest()[:8], 16) % 1000 / 1000.0
-    return 0.8 + 0.4 * h
-
-
-def variant_metric_params(
-    change_type: str,
-    code_quality: float,
-    *,
-    treatment: bool,
-    stratum: Optional[str] = None,
-) -> Dict[str, float]:
-    risks = final_risk_coefficients(change_type, code_quality, treatment=treatment)
-    sf = stratum_factor(stratum)
-    http_r = min(1.0, risks["http_5xx"] * sf)
-    p99_r = min(1.0, risks["p99"] * sf)
-    js_r = min(1.0, risks["js"] * sf)
-    log_r = min(1.0, risks["log_loss"] * sf)
-    return {
-        "http_5xx_prob": METRIC_BASELINES["HTTP 5xx 错误率"]["baseline"]
-        + METRIC_BASELINES["HTTP 5xx 错误率"]["max_delta"] * http_r,
-        "p99_mean_ms": METRIC_BASELINES["P99 响应时间"]["baseline"]
-        + METRIC_BASELINES["P99 响应时间"]["max_delta"] * p99_r,
-        "js_prob": METRIC_BASELINES["JS 异常率"]["baseline"]
-        + METRIC_BASELINES["JS 异常率"]["max_delta"] * js_r,
-        "log_loss_prob": METRIC_BASELINES["日志丢失率"]["baseline"]
-        + METRIC_BASELINES["日志丢失率"]["max_delta"] * log_r,
-    }
-
 
 def _split_users_df(split_rows: List[Dict[str, Any]]) -> pd.DataFrame:
     if not split_rows:
@@ -351,15 +308,17 @@ def simulate_request_window(
             if treatment:
                 risk_amplification = 1.0 + qf * (sens - 1.0)
                 risk_amplification = max(0.2, min(3.0, risk_amplification))
-                # 实际暴露
-                time_exposure = min(start_hour / exp_period, 1.0)
+                # 实际暴露 = 时间暴露 × 流量覆盖
+                time_exposure = min((start_hour + hours * 0.5) / exp_period, 1.0)
                 traffic_coverage = min(float(traffic_pct) / 20.0, 1.0)
                 actual_exposure = time_exposure * traffic_coverage
-                # 基线（略高于对照组）
-                baseline_val = low * 0.6
-                # 风险偏移：暴露越大、越敏感 → 偏离越多
-                risk_shift = low * base_risk * risk_amplification * sens * actual_exposure * 2.0
-                val = baseline_val + rng.normal(risk_shift, low * 0.1 * sens)
+                # 波动幅度
+                volatility = base_risk * risk_amplification * actual_exposure
+                volatility = max(0.0, min(0.8, volatility))
+                # 中位数 = low×(0.5 + base_risk×实际暴露×风险放大×敏感系数×0.5)
+                center = low * (0.5 + base_risk * actual_exposure * sens * 2.0)
+                spread = low * base_risk * actual_exposure * risk_amplification * 0.5
+                val = center + rng.normal(0.0, max(spread, low * 0.02))
                 if unit == "rate":
                     val = max(0.0, min(1.0, val))
             else:
@@ -420,6 +379,11 @@ def validate_upload_csv(df: pd.DataFrame) -> Tuple[bool, str]:
     missing = [c for c in CSV_REQUIRED_COLUMNS if c not in df.columns]
     if missing:
         return False, f"缺少必需列：{', '.join(missing)}"
+    # 检查是否有至少一个技术指标列
+    known_metrics = set(m[0] for ct in CHANGE_TYPE_METRICS.values() for m in ct)
+    metric_cols = [c for c in df.columns if c in known_metrics]
+    if not metric_cols:
+        return False, "未检测到任何技术指标列，请确保 CSV 包含当前改动类型对应的监控指标列。"
     return True, ""
 
 
@@ -427,11 +391,19 @@ def normalize_upload_csv(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     out["timestamp"] = pd.to_datetime(out["timestamp"], errors="coerce")
     out = out.dropna(subset=["timestamp"])
-    for col in ["http_5xx", "js_error", "log_loss"]:
-        out[col] = out[col].astype(int).clip(0, 1)
-    out["response_time_ms"] = out["response_time_ms"].astype(float)
     out["user_id"] = out["user_id"].astype(str)
     out["variant"] = out["variant"].astype(str)
+    # 已知技术指标名（用于类型推断）
+    known_metrics = set(m[0] for ct in CHANGE_TYPE_METRICS.values() for m in ct)
+    skip_cols = {"timestamp", "user_id", "variant", "timestamp_hour"}
+    for col in out.columns:
+        if col in skip_cols:
+            continue
+        # 所有指标列统一转数值（技术指标 + 核心指标 + 护栏指标）
+        if col in known_metrics and (col.endswith("率") or col.endswith("占比") or col == "熔断触发次数"):
+            out[col] = pd.to_numeric(out[col], errors="coerce").fillna(0).clip(0, None)
+        else:
+            out[col] = pd.to_numeric(out[col], errors="coerce").fillna(0)
     out["timestamp_hour"] = (
         out["timestamp"] - out["timestamp"].min()
     ).dt.total_seconds() / 3600.0
@@ -439,15 +411,29 @@ def normalize_upload_csv(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def aggregate_metrics(requests: pd.DataFrame) -> Dict[str, float]:
-    """聚合所有技术指标（改动类型专属列）。"""
+    """聚合所有技术指标（延迟类用 P99，率/计数类用均值）。"""
     if requests is None or requests.empty:
         return {}
-    known_metrics = set(m[0] for ct in CHANGE_TYPE_METRICS.values() for m in ct)
+    # 从 CHANGE_TYPE_METRICS 推断每个指标的单位
+    metric_units: Dict[str, str] = {}
+    for ct_metrics in CHANGE_TYPE_METRICS.values():
+        for name, low, high, unit in ct_metrics:
+            metric_units[name] = unit
     result: Dict[str, float] = {}
     for col in requests.columns:
-        if col in known_metrics:
-            val = requests[col].mean()
-            result[col] = float(val) if not np.isnan(val) else 0.0
+        if col not in metric_units:
+            continue
+        unit = metric_units[col]
+        if unit == "latency_ms":
+            # 延迟类 → P99
+            val = float(np.percentile(requests[col].dropna(), 99)) if len(requests[col].dropna()) > 0 else 0.0
+        elif unit == "count_per_hour":
+            # 计数类 → 均值（每小时次数）
+            val = float(requests[col].mean()) if not requests[col].isna().all() else 0.0
+        else:
+            # 率类 / 分数类 → 均值
+            val = float(requests[col].mean()) if not requests[col].isna().all() else 0.0
+        result[col] = val if not np.isnan(val) else 0.0
     return result
 
 
@@ -455,14 +441,14 @@ def aggregate_metrics(requests: pd.DataFrame) -> Dict[str, float]:
 # 每个改动类型的整体基础风险（值越大越危险）
 CHANGE_TYPE_BASE_RISK: Dict[str, float] = {
     "前端样式/UI调整": 0.15,
-    "前端逻辑变更（JS）": 0.20,
-    "后端接口逻辑变更": 0.25,
+    "前端逻辑变更（JS）": 0.25,
+    "后端接口逻辑变更": 0.30,
     "数据库查询变更": 0.35,
-    "依赖服务升级": 0.35,
+    "依赖服务升级": 0.30,
     "配置变更": 0.20,
-    "基础设施变更": 0.50,
+    "基础设施变更": 0.45,
     "内容/文案变更": 0.10,
-    "机器学习模型更新": 0.30,
+    "机器学习模型更新": 0.35,
 }
 
 
@@ -471,7 +457,7 @@ EXPOSURE_PERIOD: Dict[str, float] = {
     "前端样式/UI调整": 4.0, "前端逻辑变更（JS）": 4.0,
     "后端接口逻辑变更": 24.0, "数据库查询变更": 24.0,
     "依赖服务升级": 24.0, "配置变更": 4.0,
-    "基础设施变更": 48.0, "内容/文案变更": 4.0,
+    "基础设施变更": 48.0, "内容/文案变更": 24.0,
     "机器学习模型更新": 48.0,
 }
 
@@ -563,11 +549,10 @@ def hourly_trend(requests: pd.DataFrame) -> pd.DataFrame:
     rows = []
     for hour, grp in df.groupby("hour_bucket"):
         m = aggregate_metrics(grp)
-        rows.append(
-            {
-                "hour": hour,
-                "HTTP 5xx 错误率(%)": m["HTTP 5xx 错误率"] * 100,
-                "P99 响应时间(ms)": m["P99 响应时间"],
-            }
-        )
+        row = {"hour": hour}
+        if "HTTP 5xx 错误率" in m:
+            row["HTTP 5xx 错误率(%)"] = m["HTTP 5xx 错误率"] * 100
+        if "P99 响应时间" in m:
+            row["P99 响应时间(ms)"] = m["P99 响应时间"]
+        rows.append(row)
     return pd.DataFrame(rows).sort_values("hour")

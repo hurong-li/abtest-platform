@@ -24,9 +24,7 @@ from rollout_simulation import (
     get_thresholds_for,
     CODE_QUALITY_SCORE_INTRO,
     CSV_REQUIRED_COLUMNS,
-    THRESHOLDS,
     aggregate_metrics,
-    code_quality_score_formula_html,
     evaluate_tech_thresholds,
     hourly_trend,
     metrics_to_eval_results,
@@ -72,6 +70,8 @@ def init_launch_state():
         st.session_state.rollout_auto_advance = True
     if "rollout_auto_pause_severe" not in st.session_state:
         st.session_state.rollout_auto_pause_severe = True
+    if "rollout_guardrail_block_ab" not in st.session_state:
+        st.session_state.rollout_guardrail_block_ab = True
 
 
 def _reset_rollout_runtime():
@@ -82,7 +82,10 @@ def _reset_rollout_runtime():
     st.session_state.rollout_gray_paused = False
     st.session_state.gray_validation_passed = False
     st.session_state.ab_transition_mode = None
+    st.session_state.rollout_guardrail_block_ab = True
     st.session_state.pop("ab_experiment", None)
+    st.session_state.pop("_confirm_force_pass", None)
+    st.session_state.pop("_confirm_reset_gray", None)
 
 
 def _get_control_label() -> str:
@@ -139,6 +142,56 @@ def _get_stage_requests_df() -> pd.DataFrame:
         return df if idx == 0 else pd.DataFrame()
     return df[df["stage_index"] == idx]
 
+
+
+
+def _fmt_abs_change(v: float, metric_name: str) -> str:
+    """绝对变化格式化：rate→pp，latency→ms，其他→原值。"""
+    arrow = "▲" if v > 0 else ("▼" if v < 0 else "─")
+    for ct_metrics in CHANGE_TYPE_METRICS.values():
+        for mname, low, high, unit in ct_metrics:
+            if mname == metric_name:
+                if unit == "rate":
+                    return f"{arrow} {v * 100:+.4f}pp"
+                elif unit == "latency_ms":
+                    return f"{arrow} {v:+.1f} ms"
+                elif unit == "score":
+                    return f"{arrow} {v:+.4f}"
+                elif unit == "count_per_hour":
+                    return f"{arrow} {v:+.1f} 次/h"
+    return f"{arrow} {v:+.4f}"
+
+
+def _fmt_threshold(v: float, metric_name: str) -> str:
+    """阈值格式：比普通值更简洁。"""
+    for ct_metrics in CHANGE_TYPE_METRICS.values():
+        for mname, low, high, unit in ct_metrics:
+            if mname == metric_name:
+                if unit == "rate":
+                    return f"{v * 100:.2f}%"
+                elif unit == "latency_ms":
+                    return f"{v:.0f} ms"
+                elif unit == "score":
+                    return f"{v:.2f}"
+                elif unit == "count_per_hour":
+                    return f"{v:.0f} 次/h"
+    return f"{v:.2f}"
+
+def _fmt_metric_val(v: float, metric_name: str) -> str:
+    """根据指标名推断合适的显示格式。"""
+    # 从 CHANGE_TYPE_METRICS 找 unit
+    for ct_metrics in CHANGE_TYPE_METRICS.values():
+        for mname, low, high, unit in ct_metrics:
+            if mname == metric_name:
+                if unit == "rate":
+                    return f"{v * 100:.4f}%"
+                elif unit == "latency_ms":
+                    return f"{v:.1f} ms"
+                elif unit == "score":
+                    return f"{v:.4f}"
+                elif unit == "count_per_hour":
+                    return f"{v:.1f} 次/h"
+    return f"{v:.4f}"
 
 def _evaluate_current_metrics() -> Dict[str, Any]:
     df = _get_stage_requests_df()
@@ -257,17 +310,29 @@ def _render_metrics_trend(requests: pd.DataFrame):
     trend = hourly_trend(requests)
     if trend.empty:
         return
+    # 检查可用指标列，只绘制存在的
+    has_5xx = "HTTP 5xx 错误率(%)" in trend.columns
+    has_p99 = "P99 响应时间(ms)" in trend.columns
+    if not has_5xx and not has_p99:
+        return  # 没有可绘制的技术指标趋势
     fig, ax1 = plt.subplots(figsize=(8, 3))
-    line1, = ax1.plot(trend["hour"], trend["HTTP 5xx 错误率(%)"], color="#e74c3c", linewidth=2, label="HTTP 5xx 错误率")
+    lines = []
+    if has_5xx:
+        line1, = ax1.plot(trend["hour"], trend["HTTP 5xx 错误率(%)"], color="#e74c3c", linewidth=2, label="HTTP 5xx 错误率")
+        ax1.set_ylabel("5xx 错误率 (%)", color="#e74c3c")
+        ax1.tick_params(axis='y', colors='#e74c3c')
+        lines.append(line1)
     ax1.set_xlabel("累计小时")
-    ax1.set_ylabel("5xx 错误率 (%)", color="#e74c3c")
-    ax1.tick_params(axis='y', colors='#e74c3c')
-    ax2 = ax1.twinx()
-    line2, = ax2.plot(trend["hour"], trend["P99 响应时间(ms)"], color="#3498db", linewidth=2, label="P99 响应时间")
-    ax2.set_ylabel("P99 (ms)", color="#3498db")
-    ax2.tick_params(axis='y', colors='#3498db')
-    # 图例
-    lines = [line1, line2]
+    if has_p99:
+        ax2 = ax1.twinx() if has_5xx else ax1
+        if not has_5xx:
+            ax2 = ax1
+        else:
+            ax2 = ax1.twinx()
+        line2, = ax2.plot(trend["hour"], trend["P99 响应时间(ms)"], color="#3498db", linewidth=2, label="P99 响应时间")
+        ax2.set_ylabel("P99 (ms)", color="#3498db")
+        ax2.tick_params(axis='y', colors='#3498db')
+        lines.append(line2)
     ax1.legend(lines, [l.get_label() for l in lines], loc='upper left', fontsize=8)
     ax1.set_title("技术指标趋势", fontweight='bold')
     fig.tight_layout()
@@ -284,6 +349,16 @@ def _stage_dwell_met(stage: Dict[str, Any]) -> bool:
 
 
 
+def _agg_metric_by_variant(df: pd.DataFrame, col: str):
+    """从真实数据按 variant 分组计算对照/实验均值。"""
+    ctrl_label = _get_control_label()
+    ctrl_df = df[df["variant"] == ctrl_label]
+    treat_df = df[df["variant"] != ctrl_label]
+    ctrl_val = float(ctrl_df[col].mean()) if not ctrl_df.empty and col in ctrl_df.columns else 0.0
+    treat_val = float(treat_df[col].mean()) if not treat_df.empty and col in treat_df.columns else 0.0
+    return ctrl_val, treat_val, len(ctrl_df), len(treat_df)
+
+
 def _render_gray_metric_monitoring() -> None:
     """灰度期间：核心指标阈值监控 + 护栏指标阈值检查（不做统计检验）。"""
     core_list = st.session_state.get("core_metrics_list") or []
@@ -294,18 +369,24 @@ def _render_gray_metric_monitoring() -> None:
 
     st.markdown("##### 业务指标灰度监控（仅阈值比较）")
 
-    # 核心指标：检查是否触发下跌告警
     import numpy as np
-    metric_df = st.session_state.get("rollout_sim_requests")
-
-    # 等用户点击模拟按钮后才生成数据（与技術指标行为一致）
     requests_df = _get_stage_requests_df()
     if requests_df.empty:
-        st.info("📊 请先点击上方 **模拟 1 小时 / 5 小时** 生成监控数据，业务指标将在模拟后展示。")
+        src = st.session_state.get("rollout_data_source", "模拟数据")
+        if src in ("上传真实数据", "实时接入"):
+            st.info("📊 请先上传 CSV 或通过 API 上报数据，业务指标将自动计算。")
+        else:
+            st.info("📊 请先点击上方 **模拟 1 小时 / 5 小时** 生成监控数据，业务指标将在模拟后展示。")
         return
 
+    # 判断是否为真实数据（上传 CSV 或实时接入）且包含业务指标列
+    is_real = st.session_state.get("rollout_data_source") in ("上传真实数据", "实时接入")
+    has_core_cols = any(name in requests_df.columns for name in core_list)
+    has_guard_cols = any(g in requests_df.columns for g in guard_list)
+    use_real_data = is_real and (has_core_cols or has_guard_cols)
+
     rows = []
-    # 计算一次样本量，所有核心指标共用
+    # 样本量信息
     stage_idx = int(st.session_state.get("rollout_current_stage", 0))
     stages = st.session_state.get("rollout_stages") or []
     stage = stages[stage_idx] if stage_idx < len(stages) else {"pct": 5, "hours": 0}
@@ -319,24 +400,32 @@ def _render_gray_metric_monitoring() -> None:
 
     for name in core_list:
         core_cfg = st.session_state.get("core_metric") or {}
-        if core_cfg.get("type") == "比例类":
-            baseline = float(core_cfg.get("baseline_pct", 20.0)) / 100.0
-        else:
-            baseline = float(core_cfg.get("baseline_mean", 100.0))
-        seed_offset = hash(name) & 0xFFFF
-        # 种子加入时间偏移：不同时间点模拟结果不同
-        time_seed = int(elapsed_h * 100) + int(traffic_pct)
-        rng = np.random.default_rng(int(st.session_state.get("rollout_sim_seed", 42)) + seed_offset + time_seed)
-        mde = float(core_cfg.get("mde_pp", 2.0)) / 100.0 if core_cfg.get("type") == "比例类" else 0.05
-        effect = rng.uniform(-mde, mde * 1.5)
-        p_treat = max(0.001, min(0.999, baseline + effect))
-        n = gray_n
-        ctrl_vals = rng.binomial(1, baseline, n).astype(float) if core_cfg.get("type") == "比例类" else rng.normal(baseline, baseline * 0.15, n)
-        treat_vals = rng.binomial(1, p_treat, n).astype(float) if core_cfg.get("type") == "比例类" else rng.normal(baseline, baseline * 0.15, n)
-        ctrl_val = float(np.mean(ctrl_vals))
-        treat_val = float(np.mean(treat_vals))
         gray_mode = st.session_state.get(f"gray_t_mode_{name}", "相对下跌 (%)")
         gray_value = float(st.session_state.get(f"gray_t_value_{name}", 10.0))
+
+        if use_real_data and name in requests_df.columns:
+            # 从上传 CSV 计算真实对照/实验均值
+            ctrl_val, treat_val, ctrl_n, treat_n = _agg_metric_by_variant(requests_df, name)
+        else:
+            # 模拟数据
+            if core_cfg.get("type") == "比例类":
+                baseline = float(core_cfg.get("baseline_pct", 20.0)) / 100.0
+            else:
+                baseline = float(core_cfg.get("baseline_mean", 100.0))
+            seed_offset = hash(name) & 0xFFFF
+            time_seed = int(elapsed_h * 100) + int(traffic_pct)
+            rng = np.random.default_rng(int(st.session_state.get("rollout_sim_seed", 42)) + seed_offset + time_seed)
+            mde = float(core_cfg.get("mde_pp", 2.0)) / 100.0 if core_cfg.get("type") == "比例类" else 0.05
+            # 正态分布，均值在 mde/3（轻微正向），裁剪到 ±mde
+            effect = float(rng.normal(mde / 3, mde / 2))
+            effect = max(-mde, min(mde, effect))
+            p_treat = max(0.001, min(0.999, baseline + effect))
+            n = gray_n
+            ctrl_vals = rng.binomial(1, baseline, n).astype(float) if core_cfg.get("type") == "比例类" else rng.normal(baseline, baseline * 0.15, n)
+            treat_vals = rng.binomial(1, p_treat, n).astype(float) if core_cfg.get("type") == "比例类" else rng.normal(baseline, baseline * 0.15, n)
+            ctrl_val = float(np.mean(ctrl_vals))
+            treat_val = float(np.mean(treat_vals))
+
         if gray_mode == "相对下跌 (%)":
             change_pct = (treat_val - ctrl_val) / max(ctrl_val, 0.0001) * 100 if ctrl_val > 0 else 0
             triggered = change_pct < -gray_value
@@ -358,31 +447,40 @@ def _render_gray_metric_monitoring() -> None:
 
     for gi, g in enumerate(guard_list):
         r = rules.get(g, default_rule_for_metric(g))
-        rng = np.random.default_rng(int(st.session_state.get("rollout_sim_seed", 42)) + gi + 100)
-        ctrl = rng.uniform(0.03, 0.08)
-        treat = ctrl + rng.uniform(-0.03, 0.02)
-        ctrl, treat = max(0.0, min(1.0, ctrl)), max(0.0, min(1.0, treat))
-        icon, _, __ = evaluate_guardrail_status(g, ctrl, treat, r)
-        change_pp = (treat - ctrl) * 100
+        if use_real_data and g in requests_df.columns:
+            ctrl_val, treat_val, ctrl_n, treat_n = _agg_metric_by_variant(requests_df, g)
+            icon, _, __ = evaluate_guardrail_status(g, ctrl_val, treat_val, r)
+        else:
+            rng = np.random.default_rng(int(st.session_state.get("rollout_sim_seed", 42)) + gi + 100)
+            # 护栏基线 1%-5%，正态漂移微负，裁剪到 [-3%, +8%]
+            ctrl_val = float(rng.uniform(0.01, 0.05))
+            drift = float(rng.normal(-0.005, 0.02))
+            drift = max(-0.03, min(0.08, drift))
+            treat_val = float(np.clip(ctrl_val + drift, 0.001, 0.999))
+            icon, _, __ = evaluate_guardrail_status(g, ctrl_val, treat_val, r)
+        change_pp = (treat_val - ctrl_val) * 100
         rows.append({
             "类型": "护栏",
             "指标": g,
-            "对照均值": f"{ctrl*100:.2f}%",
-            "实验均值": f"{treat*100:.2f}%",
+            "对照均值": f"{ctrl_val*100:.2f}%",
+            "实验均值": f"{treat_val*100:.2f}%",
             "变化": f"{change_pp:+.2f}pp",
-
             "状态": f"{icon} {'告警' if '⚠' in icon or '🔴' in icon else '正常'}",
         })
 
+    # 存储业务告警状态供强制规则使用（核心/护栏超阈值阻止衔接 A/B）
+    st.session_state._rollout_biz_alert = any(
+        r["状态"].startswith("🔴") or ("⚠" in r["状态"])
+        for r in rows
+    )
+
     if rows:
-        # 显示当前灰度阶段信息
         stage_idx = int(st.session_state.get("rollout_current_stage", 0))
         stages = st.session_state.get("rollout_stages") or []
         if stage_idx < len(stages):
-            pct = stages[stage_idx].get("pct", 5)
-            elapsed = float(st.session_state.get("rollout_stage_elapsed_hours", 0))
-            st.caption(f"当前阶段：**{traffic_pct}%** 流量，已运行 **{elapsed_h:.1f}h**，样本量 ≈**{gray_n}**/组")
-            if gray_n < 100:
+            st.caption(f"当前阶段：**{traffic_pct}%** 流量，已运行 **{elapsed_h:.1f}h**"
+                       f"（{'真实数据' if use_real_data else '模拟样本 ≈' + str(gray_n) + '/组'}）")
+            if not use_real_data and gray_n < 100:
                 st.warning("⚠️ 样本量较小（<100/组），核心指标波动较大，告警仅供参考。建议继续放量观察。")
         st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
@@ -431,7 +529,11 @@ def _render_gray_validation_progress(stage: Dict[str, Any], eval_out: Dict[str, 
     _render_gray_metric_monitoring()
 
     if pct_ok and hours_ok and tech_ok:
-        st.success("已满足灰度验证条件，可确认通过并选择 A/B 衔接方式。")
+        # 强制规则：核心/护栏超阈值时阻止衔接
+        if st.session_state.get("rollout_guardrail_block_ab", True) and st.session_state.get("_rollout_biz_alert"):
+            st.warning("⚠️ 存在告警项，暂不允许衔接 A/B 实验")
+        else:
+            st.success("已满足灰度验证条件，可确认通过并选择 A/B 衔接方式。")
     else:
         missing = []
         if not tech_ok and has_tech_data:
@@ -538,13 +640,17 @@ def _render_auto_rollout_rules():
 
     st.checkbox(
         "全部技术指标为低风险时，才允许进入下一阶段",
-        value=st.session_state.get("rollout_auto_advance", True),
         key="rollout_auto_advance",
     )
     st.checkbox(
         "触发技术严重告警时，自动暂停灰度",
-        value=st.session_state.get("rollout_auto_pause_severe", True),
         key="rollout_auto_pause_severe",
+    )
+    st.checkbox(
+        "核心指标 & 护栏指标超过阈值时，不允许衔接 A/B 实验",
+        key="rollout_guardrail_block_ab",
+        help="灰度验证通过后，若核心指标触发下跌告警或护栏指标超出阈值，将阻止进入 A/B 实验。"
+        "阈值在「指标配置」页面中独立设置，默认启用。",
     )
 
     st.markdown("**预设放量路径**")
@@ -561,19 +667,19 @@ def _render_auto_rollout_rules():
         )
     st.dataframe(pd.DataFrame(preview_rows), use_container_width=True, hide_index=True)
 
+    extra_cond = ""
+    if st.session_state.get("rollout_guardrail_block_ab", True):
+        extra_cond = "、核心/护栏指标未触发告警"
     st.info(
         f"**灰度验证节点**：流量达到 **{GRAY_VALIDATION_TRAFFIC_PCT}%** 后，"
-        f"至少运行 **{GRAY_VALIDATION_MIN_HOURS} 小时** 且技术指标正常，"
+        f"至少运行 **{GRAY_VALIDATION_MIN_HOURS} 小时** 且技术指标正常{extra_cond}，"
         "方可确认通过并进入 A/B 实验衔接。"
     )
 
 
 def render_step_rollout_plan():
     st.markdown("### 放量计划设置")
-    st.caption(
-        "灰度阶段检验**技术指标 + 核心指标 + 护栏指标**。核心指标做阈值比较（下跌告警），"
-        "启动 A/B 测试后再开始统计检验。"
-    )
+    st.info("灰度阶段检验**技术指标 + 核心指标 + 护栏指标**。核心指标做阈值比较（下跌告警），启动 A/B 测试后再开始统计检验。")
 
     rollout_mode = st.radio(
         "放量模式",
@@ -624,15 +730,18 @@ def render_step_monitoring():
     if configs and labels:
         st.markdown("##### 实验组改动（来自实验基础配置）")
         st.caption(CODE_QUALITY_SCORE_INTRO)
-        st.markdown(code_quality_score_formula_html(), unsafe_allow_html=True)
+        from rollout_simulation import get_score_config
         indexed = {int(item.get("variant_index", -1)): item for item in configs}
         for i, label in enumerate(labels):
             if i == 0:
                 continue
             item = indexed.get(i, {})
+            ct = item.get('change_type', '—')
+            sc = get_score_config(ct) if ct != '—' else {}
+            score_label = sc.get("label", "评分")
             st.caption(
-                f"**{label}**：{item.get('change_type', '—')} · "
-                f"代码质量 **{item.get('code_quality', '—')}/100**"
+                f"**{label}**：{ct} · "
+                f"{score_label} **{item.get('code_quality', '—')}/100**"
             )
     else:
         st.caption("请先在 **实验基础配置** 中为各实验组设置改动类型与代码质量。")
@@ -641,21 +750,52 @@ def render_step_monitoring():
         min_value=1.0,
         max_value=1000.0,
         step=1.0,
+        value=st.session_state.get("rollout_rpu_ph", 10.0),
         key="rollout_rpu_ph",
         help="泊松分布均值 λ，用于请求级随机模拟。",
     )
 
+    sources = ["模拟数据", "上传真实数据", "实时接入"]
+    cur_src = st.session_state.rollout_data_source
+    src_idx = 0 if cur_src == "模拟数据" else (1 if cur_src == "上传真实数据" else 2)
     st.radio(
         "监控数据来源",
-        ["模拟数据", "上传真实数据"],
-        index=0 if st.session_state.rollout_data_source == "模拟数据" else 1,
+        sources,
+        index=src_idx,
         horizontal=True,
         key="rollout_data_source_radio",
     )
-    st.caption(
-        f"上传 CSV 需包含列：{', '.join(CSV_REQUIRED_COLUMNS)}。"
-        "若已上传真实数据，运行时将优先使用真实数据。"
-    )
+    # — 共享 CSV 上传（仅上传真实数据模式）—
+    if st.session_state.get("rollout_data_source_radio") == "上传真实数据":
+        with st.expander("📎 上传全量数据 CSV（可选，所有阶段共享）", expanded=False):
+            from data_loader import render_shared_uploader
+            shared_df = render_shared_uploader("gray")
+            if shared_df is not None:
+                st.session_state.rollout_sim_requests = shared_df
+    if st.session_state.get("rollout_data_source_radio") == "实时接入":
+        import persistence
+        exp_id = st.session_state.get("_live_experiment_id")
+        if not exp_id:
+            exps = persistence.list_experiments()
+            if exps:
+                exp_id = exps[0]["id"]
+                st.session_state._live_experiment_id = exp_id
+        if exp_id:
+            evt_cnt = persistence.get_events_count(exp_id)
+            st.caption(
+                f"实时接入模式：从 API 上报事件中读取监控数据。"
+                f"当前实验 #{exp_id} 已上报 **{evt_cnt}** 条事件。"
+                f"技术指标/核心指标/护栏指标均从真实事件计算。"
+            )
+        else:
+            st.caption(
+                "实时接入模式：请先在侧边栏「实验存档」保存并加载实验，"
+                "然后通过 API 上报监控数据。"
+            )
+    elif st.session_state.get("rollout_data_source_radio") == "上传真实数据":
+        st.caption("请在上方折叠区上传 CSV，可共享给 AA / A/B 阶段使用。")
+    else:
+        st.caption("请求级随机模拟：基于改动类型和代码质量评分生成合成监控数据。")
 
     c1, c2 = st.columns(2)
     with c1:
@@ -684,6 +824,9 @@ def _build_launch_summary() -> Dict[str, Any]:
         "rollout_auto_pause_severe": st.session_state.get(
             "rollout_auto_pause_severe", True
         ),
+        "rollout_guardrail_block_ab": st.session_state.get(
+            "rollout_guardrail_block_ab", True
+        ),
         "rollout_sim_config": dict(st.session_state.get("rollout_sim_config", {})),
         "rollout_data_source": st.session_state.get("rollout_data_source", "模拟数据"),
         "gray_validation_passed": st.session_state.get("gray_validation_passed"),
@@ -711,9 +854,19 @@ def render_step_confirm_launch():
             item = indexed.get(i, {})
             tc_bits.append(f"{label}:{item.get('change_type', '—')}")
         st.caption(
-            f"模拟：{' · '.join(tc_bits) if tc_bits else sim_cfg.get('change_type', '—')} · "
-            f"λ={sim_cfg.get('requests_per_user_per_hour', 10)}/用户/小时"
+            f"模拟：{' · '.join(tc_bits) if tc_bits else sim_cfg.get('change_type', '—')}"
+            f" | λ={float(st.session_state.get('rollout_rpu_ph', 10)):.0f} 请求/用户/小时"
         )
+    elif summary.get("rollout_data_source") == "实时接入":
+        import persistence
+        exp_id = st.session_state.get("_live_experiment_id")
+        if not exp_id:
+            exps = persistence.list_experiments()
+            if exps:
+                exp_id = exps[0]["id"]
+                st.session_state._live_experiment_id = exp_id
+        evt_cnt = persistence.get_events_count(exp_id) if exp_id else 0
+        st.caption(f"监控数据：实时接入（实验 #{exp_id or '—'}，{evt_cnt} 条事件）")
     else:
         st.caption("监控数据：上传真实 CSV")
     if mode == "自动放量":
@@ -722,8 +875,10 @@ def render_step_confirm_launch():
             auto_bits.append("条件满足自动推进")
         if summary.get("rollout_auto_pause_severe", True):
             auto_bits.append("严重告警自动暂停")
+        if summary.get("rollout_guardrail_block_ab", True):
+            auto_bits.append("核心/护栏超阈值时阻止衔接 A/B")
         if auto_bits:
-            st.caption("规则：" + " · ".join(auto_bits))
+            st.markdown("**规则：" + " · ".join(auto_bits) + "**")
     st.dataframe(
         pd.DataFrame(
             [{"阶段": i + 1, "流量": f"{x['pct']}%", "停留(小时)": x["hours"]} for i, x in enumerate(summary["rollout_stages"])]
@@ -781,16 +936,18 @@ def _render_technical_results(eval_out: Dict[str, Any], stage_pct: Optional[int]
 
 
 def _render_data_source_panel(summary: Dict[str, Any]):
-    use_real = summary.get("rollout_data_source", "模拟数据") == "上传真实数据"
-    toggle = st.toggle(
-        "使用上传的真实数据",
-        value=use_real,
-        key="rollout_use_real_data_toggle",
-        help="开启后优先使用 CSV 真实数据，关闭则使用请求级随机模拟。",
+    cur_src = summary.get("rollout_data_source", "模拟数据")
+    src_idx = 0 if cur_src == "模拟数据" else (1 if cur_src == "上传真实数据" else 2)
+    new_src = st.radio(
+        "监控数据来源",
+        ["模拟数据", "上传真实数据", "实时接入"],
+        index=src_idx,
+        horizontal=True,
+        key="rollout_runtime_data_source",
     )
-    st.session_state.rollout_data_source = "上传真实数据" if toggle else "模拟数据"
+    st.session_state.rollout_data_source = new_src
 
-    if toggle:
+    if new_src == "上传真实数据":
         uploaded = st.file_uploader(
             "上传监控 CSV",
             type=["csv"],
@@ -814,6 +971,22 @@ def _render_data_source_panel(summary: Dict[str, Any]):
             st.success(f"已加载 {len(st.session_state.rollout_sim_requests):,} 条请求记录。")
         elif _get_requests_df().empty:
             st.caption("请上传包含必需列的 CSV 文件。")
+    elif new_src == "实时接入":
+        import persistence
+        exp_id = st.session_state.get("_live_experiment_id")
+        if exp_id:
+            live_df = persistence.get_events_as_requests_df(exp_id)
+            if not live_df.empty:
+                st.session_state.rollout_sim_requests = live_df
+            evt_cnt = persistence.get_events_count(exp_id)
+            st.success(
+                f"实时接入：已从实验 #{exp_id} 读取 **{evt_cnt}** 条事件，"
+                f"**{len(live_df)}** 条请求记录。"
+            )
+            if st.button("🔄 刷新实时数据", key="refresh_live_rollout"):
+                st.rerun()
+        else:
+            st.warning("请先在「实验管理」中加载实验，然后通过 API 上报监控数据。")
     else:
         cfg = summary.get("rollout_sim_config") or st.session_state.get("rollout_sim_config", {})
         labels = st.session_state.get("experiment_basic_variant_labels") or []
@@ -826,8 +999,8 @@ def _render_data_source_panel(summary: Dict[str, Any]):
             item = indexed.get(i, {})
             tc_bits.append(f"{label}:{item.get('change_type', '—')}")
         st.caption(
-            f"实验组改动：{' · '.join(tc_bits) if tc_bits else cfg.get('change_type', '—')} · "
-            f"λ={cfg.get('requests_per_user_per_hour', 10)}/用户/小时"
+            f"实验组 {' · '.join(tc_bits) if tc_bits else cfg.get('change_type', '—')}"
+            f" | λ={float(st.session_state.get('rollout_rpu_ph', 10)):.0f} 请求/用户/小时"
         )
 
 
@@ -876,13 +1049,34 @@ def _render_running_status(summary: Dict[str, Any]):
     elapsed = _stage_runtime_hours(stage)
     dwell_met = _stage_dwell_met(stage)
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("当前阶段", tmpl["title"])
-    c2.metric("流量", f"{stage['pct']}%")
-    c3.metric("本阶段已运行", f"{elapsed:.0f} 小时")
-    c4.metric("本阶段需停留", f"{stage['hours']} 小时")
-
-    st.warning("灰度阶段同时监测**技术指标 + 业务指标**（业务指标仅做阈值比较）；A/B 测试启动后进行统计检验。")
+    # 实验信息行
+    cfg = summary.get("rollout_sim_config") or st.session_state.get("rollout_sim_config", {})
+    ct = cfg.get("change_type", _get_current_change_type())
+    rpu = float(st.session_state.get("rollout_rpu_ph", 10))
+    # 阶段信息表格（带颜色）
+    if dwell_met:
+        status_text = "✅ 已满足"
+        status_color = "#12B76A"; status_bg = "#ECFDF3"
+    else:
+        remaining = max(0, stage['hours'] - elapsed)
+        status_text = f"⏳ 未满足（还需 {remaining:.0f} 小时）"
+        status_color = "#B54708"; status_bg = "#FFFAEB"
+    st.markdown(
+        f'<table style="width:100%;border-collapse:collapse;font-size:0.88rem;">'
+        f'<tr style="color:#475467;">'
+        f'<th style="text-align:left;padding:0.35rem;">当前阶段</th>'
+        f'<th style="text-align:left;padding:0.35rem;">已运行</th>'
+        f'<th style="text-align:left;padding:0.35rem;">需停留</th>'
+        f'<th style="text-align:left;padding:0.35rem;">状态</th></tr>'
+        f'<tr style="color:#101828;">'
+        f'<td style="padding:0.35rem;">{tmpl["title"]}</td>'
+        f'<td style="padding:0.35rem;">{elapsed:.0f} 小时</td>'
+        f'<td style="padding:0.35rem;">{stage["hours"]} 小时</td>'
+        f'<td style="padding:0.35rem;"><span style="color:{status_color};background:{status_bg};'
+        f'padding:0.15rem 0.5rem;border-radius:0.3rem;font-weight:500;">{status_text}</span></td>'
+        f'</tr></table>',
+        unsafe_allow_html=True,
+    )
 
     if st.session_state.get("rollout_gray_paused"):
         st.error("⚠️ 灰度已暂停（技术指标高风险）。修复问题后可人工恢复。")
@@ -893,47 +1087,46 @@ def _render_running_status(summary: Dict[str, Any]):
     requests_df = _get_stage_requests_df()
     n_requests = len(requests_df)
 
-    with st.expander("数据来源 / 模拟时间推进", expanded=idx == 0 and elapsed < GRAY_VALIDATION_MIN_HOURS):
-        _render_data_source_panel(summary)
-        use_sim = st.session_state.get("rollout_data_source", "模拟数据") == "模拟数据"
-        if use_sim:
-            stage_pct = int(stage["pct"])
-            st.caption(
-                f"当前灰度流量 **{stage_pct}%**。"
-                "模拟仅推进本阶段时间与监控数据，不会自动切换流量阶段；"
-                "满足停留时间后请手动点击「进入下一阶段」。"
-            )
-            dc1, dc2, dc3, dc4 = st.columns(4)
-            with dc1:
-                if st.button(f"+ 模拟 1 小时（{stage_pct}% 流量）", key="sim_add_1h"):
-                    if _run_simulation_window(1.0):
-                        st.rerun()
-            with dc2:
-                if st.button(f"+ 模拟 5 小时（{stage_pct}% 流量）", key="sim_add_5h"):
-                    if _run_simulation_window(5.0):
-                        st.rerun()
-            with dc3:
-                min_hours = float(stage.get("hours", GRAY_VALIDATION_MIN_HOURS))
-                remaining = max(0, min_hours - elapsed)
-                if remaining > 0 and not (elapsed <= 0 and n_requests == 0):
-                    if st.button(f"模拟至达标（+{remaining:.0f}h）", key="sim_fill_remaining"):
-                        if _run_simulation_window(remaining):
-                            st.rerun()
-                elif remaining <= 0 and not (elapsed <= 0 and n_requests == 0):
-                    st.button("已达标", key="sim_fill_remaining", disabled=True)
-            with dc4:
-                st.metric("本阶段请求", f"{n_requests:,}")
-                st.caption(f"灰度流量 {stage_pct}%")
+    # ═══ 进度条 ═══
+    progress = min(1.0, elapsed / max(stage['hours'], 1)) if stage['hours'] > 0 else 0
+    st.progress(progress, text=f"阶段进度 {progress*100:.0f}%")
 
-            # 跳至 20% 按钮（独立一行，仅低于 20% 时显示）
-            at_20_or_above = stage["pct"] >= GRAY_VALIDATION_TRAFFIC_PCT
-            no_data_yet = elapsed <= 0 and n_requests == 0
-            if not at_20_or_above:
-                st.caption("")
-                if no_data_yet:
-                    st.button("跳至 20% 灰度验证阶段", key="sim_jump_20", disabled=True,
-                              help="请先点击 模拟1小时/5小时 生成当前阶段数据")
-                elif st.button("跳至 20% 灰度验证阶段", key="sim_jump_20"):
+    # ═══ 模拟控制（独立区域，更显眼） ═══
+    st.markdown("##### ⏱️ 模拟时间推进")
+    use_sim = st.session_state.get("rollout_data_source", "模拟数据") == "模拟数据"
+    stage_pct = int(stage["pct"])
+    if use_sim:
+        dc1, dc2, dc3 = st.columns(3)
+        with dc1:
+            if st.button(f"+ 模拟 1 小时（{stage_pct}% 流量）", key="sim_add_1h", use_container_width=True):
+                if _run_simulation_window(1.0):
+                    st.rerun()
+        with dc2:
+            if st.button(f"+ 模拟 5 小时（{stage_pct}% 流量）", key="sim_add_5h", use_container_width=True):
+                if _run_simulation_window(5.0):
+                    st.rerun()
+        with dc3:
+            min_hours = float(stage.get("hours", GRAY_VALIDATION_MIN_HOURS))
+            remaining = max(0, min_hours - elapsed)
+            if remaining > 0 and not (elapsed <= 0 and n_requests == 0):
+                if st.button(f"模拟至达标（+{remaining:.0f}h）", key="sim_fill_remaining", use_container_width=True):
+                    if _run_simulation_window(remaining):
+                        st.rerun()
+            elif remaining <= 0 and not (elapsed <= 0 and n_requests == 0):
+                st.button(f"✅ 已满足（{stage['hours']}h/{stage['pct']}%流量）", key="sim_fill_remaining", disabled=True, use_container_width=True)
+
+        # ═══ 本阶段统计 ═══
+        s1, s2 = st.columns(2)
+        s1.metric("📊 请求数", f"{n_requests:,}")
+        s2.metric("🎛️ 流量", f"{stage_pct}%")
+        st.caption("📊 样本量随流量和时间动态变化。")
+
+        # ═══ 跳至 20% ═══
+        at_20_or_above = stage["pct"] >= GRAY_VALIDATION_TRAFFIC_PCT
+        no_data_yet = elapsed <= 0 and n_requests == 0
+        if not at_20_or_above:
+            if dwell_met:
+                if st.button("🚀 跳至 20% 灰度验证阶段", key="sim_jump_20", type="primary", use_container_width=True):
                     for i, s in enumerate(stages):
                         if s["pct"] >= GRAY_VALIDATION_TRAFFIC_PCT:
                             st.session_state.rollout_current_stage = i
@@ -943,10 +1136,17 @@ def _render_running_status(summary: Dict[str, Any]):
                         st.session_state.rollout_current_stage = min(1, len(stages) - 1)
                         st.session_state.rollout_stage_elapsed_hours = 0.0
                     st.rerun()
-        else:
-            st.metric("已加载请求", f"{n_requests:,}")
+            else:
+                st.button("🚀 跳至 20% 灰度验证阶段", key="sim_jump_20", disabled=True,
+                          help="需满足本阶段停留时间", use_container_width=True)
+    else:
+        st.metric("已加载请求", f"{n_requests:,}")
 
-        st.info("📊 样本量随流量和时间动态变化。")
+    # ═══ 数据来源（折叠） ═══
+    is_upload_mode = st.session_state.get("rollout_data_source", "模拟数据") == "上传真实数据"
+    with st.expander("📂 数据来源 / 上传 CSV", expanded=is_upload_mode):
+        _render_data_source_panel(summary)
+
 
     stage_pct = int(stage["pct"])
     st.markdown(f"##### 灰度整体技术监控 · {stage_pct}% 流量 · {tmpl['duration_hint']}")
@@ -1007,39 +1207,35 @@ def _render_running_status(summary: Dict[str, Any]):
                         change_str = "—"
                     else:
                         arrow = "▲" if chg > 0 else ("▼" if chg < 0 else "─")
-                        change_str = f"{arrow} {chg:+.0f}%"
+                        change_str = f"{arrow} {chg:+.1f}%"
                     th = thresholds.get(key, {"low": 999, "high": 999, "unit": "rate"})
                     warn_val = float(th.get("low", 999))
                     severe_val = float(th.get("high", warn_val * 2))
                     # 阈值对比 + 变化方向
                     if new_v >= severe_val:
-                        risk = f"超严重阈值 {severe_val}"
+                        risk = f"🔴 高风险（超阈值）"
                     elif new_v >= warn_val:
-                        risk = f"超告警阈值 {warn_val}"
+                        risk = f"🟡 中风险（达到阈值）"
                     else:
-                        risk = f"低于阈值 {warn_val}"
+                        risk = f"🟢 低风险（未达阈值）"
                     if chg is None:
                         eval_text = f"— 无法计算（{risk}）"
-                    elif chg > 100:
-                        eval_text = f"🔴 显著恶化（{risk}）"
-                    elif chg > 50:
-                        eval_text = f"🟡 变差 +{chg:.0f}%（{risk}）"
-                    elif chg > 10:
-                        eval_text = f"🟡 略升 +{chg:.0f}%（{risk}）"
-                    elif chg >= -10:
-                        eval_text = f"— 持平（{risk}）"
-                    elif chg >= -50:
-                        eval_text = f"✅ 改善 {chg:.0f}%（{risk}）"
                     else:
-                        eval_text = f"✅ 显著改善 {chg:.0f}%（{risk}）"
+                        eval_text = risk
                     if chg is not None:
                         conclusions.append((key, eval_text, new_v, warn_val))
+                    abs_change = new_v - old_v
+                    # 绝对变化用 pp（率类）或原单位
+                    abs_str = _fmt_abs_change(abs_change, key)
+                    threshold_str = _fmt_threshold(warn_val, key)
                     comp_rows.append({
                         "指标": key,
-                        "旧版本": f"{old_v:.4f}%" if "5xx" in key or "JS" in key or "日志" in key else f"{old_v:.1f}ms",
-                        "新版本": f"{new_v:.4f}%" if "5xx" in key or "JS" in key or "日志" in key else f"{new_v:.1f}ms",
-                        "变化": change_str,
-                        "评价": eval_text,
+                        "旧值": _fmt_metric_val(old_v, key),
+                        "新值": _fmt_metric_val(new_v, key),
+                        "绝对变化": abs_str,
+                        "相对变化": change_str,
+                        "阈值": threshold_str,
+                        "状态": eval_text,
                     })
                 except (ValueError, KeyError):
                     pass
@@ -1101,6 +1297,10 @@ def _render_running_status(summary: Dict[str, Any]):
         and eval_out["tech_pass"]
         and not st.session_state.get("rollout_gray_paused")
     )
+    # 强制规则：核心/护栏超阈值时阻止衔接 A/B
+    if eligible and summary.get("rollout_guardrail_block_ab", True):
+        if st.session_state.get("_rollout_biz_alert"):
+            eligible = False
     if eligible:
         st.markdown("---")
         if st.button("确认：灰度验证通过 →", type="primary", key="gray_pass_btn"):
@@ -1115,10 +1315,65 @@ def _render_running_status(summary: Dict[str, Any]):
             go_to_workflow_step("sim", group_id="validate")
     elif not eval_out["tech_pass"]:
         st.error("存在技术严重告警，请先修复后再继续灰度或回滚。")
+    elif (
+        gray_validation_eligible(stage["pct"], int(elapsed))
+        and eval_out["tech_pass"]
+        and not st.session_state.get("rollout_gray_paused")
+        and summary.get("rollout_guardrail_block_ab", True)
+        and st.session_state.get("_rollout_biz_alert")
+    ):
+        st.warning(
+            "⚠️ 技术指标已达标，但核心/护栏指标触发告警，"
+            "自动放量规则已拦截进入 A/B 实验。"
+            "请查看上方「业务指标灰度监控」中的告警详情。"
+        )
+        st.caption("解决方案：")
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            if st.button(
+                "等待自动恢复", key="biz_wait_recover",
+                help="继续推进灰度，系统检测到指标正常后自动放行",
+            ):
+                st.rerun()
+        with c2:
+            if st.button(
+                "强制进入实验", key="force_pass_biz_alert",
+                help="本次忽略告警，仅对当前版本生效",
+            ):
+                st.session_state._confirm_force_pass = True
+                st.rerun()
+        with c3:
+            if st.button(
+                "本次灰度关闭此规则", key="disable_biz_alert_rule",
+                help="仅本次不检查，下次灰度仍会检查",
+            ):
+                st.session_state.rollout_guardrail_block_ab = False
+                st.rerun()
+        # 二次确认：强制进入实验
+        if st.session_state.get("_confirm_force_pass"):
+            st.error("⚠️ 确认强制进入实验？这将忽略当前业务告警，直接通过灰度验证。")
+            cc1, cc2 = st.columns(2)
+            with cc1:
+                if st.button("✅ 确认强制进入", key="confirm_force_pass",
+                             help="仅对当前版本生效"):
+                    st.session_state.gray_validation_passed = True
+                    cfg = st.session_state.get("experiment_launch_config") or _build_launch_summary()
+                    cfg["gray_validation_passed"] = True
+                    cfg["gray_validation_stage"] = {
+                        "pct": stage["pct"],
+                        "hours": int(elapsed),
+                    }
+                    st.session_state.experiment_launch_config = cfg
+                    st.session_state.pop("_confirm_force_pass", None)
+                    go_to_workflow_step("sim", group_id="validate")
+            with cc2:
+                if st.button("↩ 取消", key="cancel_force_pass"):
+                    st.session_state.pop("_confirm_force_pass", None)
+                    st.rerun()
 
 
 def render_experiment_launch():
-    st.caption("灰度监测技术指标 + 业务指标（业务指标仅做阈值比较，不做统计检验）；通过后衔接 A/B 测试。")
+
 
     if not _prerequisites_ok():
         st.warning("请先在 **指标配置** 保存核心指标，并在 **样本量计算器** 中保存 **决策指标参数**。")
@@ -1126,16 +1381,33 @@ def render_experiment_launch():
 
     init_launch_state()
 
+    st.caption("💡 灰度通过后自动衔接 A/B 测试。")
+
     if st.session_state.get("experiment_launched"):
         summary = st.session_state.get("experiment_launch_config") or _build_launch_summary()
         _render_running_status(summary)
-        if st.button("结束本次灰度（重新配置）", key="reset_gray_launch"):
-            st.session_state.experiment_launched = False
-            st.session_state.launch_step = 1
-            _reset_rollout_runtime()
-            st.session_state.rollout_stages = default_rollout_stages()
-            st.session_state.pop("split_result", None)
-            st.rerun()
+        st.markdown("---")
+        if not st.session_state.get("_confirm_reset_gray"):
+            if st.button("⛔ 结束本次灰度（重新配置）", key="reset_gray_launch",
+                         help="⚠️ 将丢失当前灰度进度，返回配置页面"):
+                st.session_state._confirm_reset_gray = True
+                st.rerun()
+        else:
+            st.error("⚠️ 确认结束本次灰度？当前灰度进度、模拟数据将全部丢失。")
+            cc1, cc2 = st.columns(2)
+            with cc1:
+                if st.button("✅ 确认结束", key="confirm_reset_gray"):
+                    st.session_state.pop("_confirm_reset_gray", None)
+                    st.session_state.experiment_launched = False
+                    st.session_state.launch_step = 1
+                    _reset_rollout_runtime()
+                    st.session_state.rollout_stages = default_rollout_stages()
+                    st.session_state.pop("split_result", None)
+                    st.rerun()
+            with cc2:
+                if st.button("↩ 取消", key="cancel_reset_gray"):
+                    st.session_state.pop("_confirm_reset_gray", None)
+                    st.rerun()
         return
 
     render_launch_progress()

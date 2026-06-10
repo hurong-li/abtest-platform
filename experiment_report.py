@@ -14,7 +14,7 @@ from ab_stats import (
     planned_experiment_days,
 )
 import matplotlib.pyplot as plt
-import numpy as np
+import numpy as np1
 import pandas as pd
 import streamlit as st
 
@@ -765,12 +765,15 @@ def _design_mde_readout(analysis: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         core = core or {}
     is_prop = analysis.get("metric_type") == "比例类"
     observed = float(analysis.get("abs_diff", 0.0))
+    p_val = analysis.get("p_value")
+    sig = bool(analysis.get("significant"))
+    sig_text = f"p = {p_val:.4f}（{'显著' if sig else '不显著'}）" if p_val is not None else ""
     if is_prop:
         mde = float(core.get("mde_pp") or 0.0)
         if mde <= 0:
             return None
         unit = "pp"
-        mde_label = f"±{mde:.2f} pp"
+        mde_label = f"{mde:.2f} pp（绝对值）"
         observed_label = f"{observed:+.2f} pp"
         meets = abs(observed) >= mde
     else:
@@ -778,11 +781,10 @@ def _design_mde_readout(analysis: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if mde <= 0:
             return None
         unit = ""
-        mde_label = f"±{mde:.2f}"
+        mde_label = f"{mde:.2f}（绝对值）"
         observed_label = f"{observed:+.2f}"
         meets = abs(observed) >= mde
 
-    sig = bool(analysis.get("significant"))
     if meets and sig and observed > 0:
         status, level = "达到设计 MDE 且统计显著", "success"
     elif meets and observed > 0:
@@ -792,7 +794,7 @@ def _design_mde_readout(analysis: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     elif sig and observed <= 0:
         status, level = "统计显著但方向为负", "error"
     else:
-        status, level = "未达设计 MDE，证据不足", "info"
+        status, level = f"观测效应绝对值未达 MDE（{abs(observed):.2f} < {mde:.2f}）", "warning"
 
     return {
         "mde_label": mde_label,
@@ -801,6 +803,7 @@ def _design_mde_readout(analysis: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "status": status,
         "level": level,
         "metric_name": analysis.get("metric_name", "—"),
+        "sig_text": sig_text,
     }
 
 
@@ -891,6 +894,9 @@ def _north_star_alignment_readout(analysis: Dict[str, Any]) -> Optional[Dict[str
     current = int(st.session_state.get("ab_experiment_current_day") or 0)
     n_rows = len(work)
     period = f"截至第 {current} 天累计样本（n={n_rows:,}，与决策指标同期）"
+    # 相对变化百分比
+    rel_pct = (ns_delta / control_v * 100) if control_v and control_v != 0 else None
+    rel_delta_label = f"{rel_pct:+.2f}%" if rel_pct is not None else None
     return {
         "north_star": north,
         "missing": False,
@@ -898,6 +904,7 @@ def _north_star_alignment_readout(analysis: Dict[str, Any]) -> Optional[Dict[str
         "control_label": c_label,
         "treatment_label": t_label,
         "delta_label": delta_label,
+        "rel_delta_label": rel_delta_label,
         "aligned": aligned,
         "status": status,
         "level": level,
@@ -911,50 +918,72 @@ def _render_mde_and_north_star_readout(analysis: Dict[str, Any]) -> None:
         return
 
     st.markdown("##### 效应 vs 设计 · 北极星同向")
-    c1, c2 = st.columns(2)
 
-    with c1:
-        st.markdown("**决策指标 vs 设计 MDE**")
-        if mde:
-            st.markdown(
-                f"- 设计 MDE：**{mde['mde_label']}**（样本量计算时设定）  \n"
-                f"- 观测效应：**{mde['observed_label']}**  \n"
-                f"- 判定：**{mde['status']}**"
+    card_style = (
+        "background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;"
+        "padding:0.75rem 1rem;margin-bottom:0.75rem;"
+    )
+
+    # 卡片 1：决策指标 vs 设计 MDE
+    if mde:
+        mde_html = (
+            f"<div style='{card_style}'>"
+            f"<p style='margin:0 0 0.4rem;font-weight:600;color:#1E293B;'>"
+            f"📋 决策指标 vs 设计 MDE</p>"
+            f"<p style='margin:0 0 0.15rem;font-size:0.875rem;color:#374151;'>"
+            f"设计 MDE：<b>{mde['mde_label']}</b></p>"
+            f"<p style='margin:0 0 0.15rem;font-size:0.875rem;color:#374151;'>"
+            f"观测效应：<b>{mde['observed_label']}</b></p>"
+        )
+        if mde.get("sig_text"):
+            mde_html += (
+                f"<p style='margin:0 0 0.15rem;font-size:0.875rem;color:#374151;'>"
+                f"统计显著性：{mde['sig_text']}</p>"
             )
-            if mde["level"] == "success":
-                st.success(mde["status"])
-            elif mde["level"] == "warning":
-                st.warning(mde["status"])
-            elif mde["level"] == "error":
-                st.error(mde["status"])
-            else:
-                st.info(mde["status"])
-        else:
-            st.caption("未找到决策指标 MDE 参数，请在「样本量计算器」保存决策指标参数。")
+        mde_html += (
+            f"<p style='margin:0;font-size:0.875rem;'>"
+            f"判定：<b>{mde['status']}</b></p></div>"
+        )
+        st.markdown(mde_html, unsafe_allow_html=True)
 
-    with c2:
-        st.markdown("**北极星同向检查**")
-        if not ns:
-            st.caption("未配置北极星指标。")
-        elif ns.get("missing"):
-            st.caption(f"暂无 **{ns['north_star']}** 趋势数据，请确保实验数据含北极星列。")
-        else:
-            st.markdown(
-                f"- 北极星：**{ns['north_star']}**（{ns['period']}）  \n"
-                f"- 对照组 {ns['control_label']} · 实验组 {ns['treatment_label']}  \n"
-                f"- 组间差：**{ns['delta_label']}**  \n"
-                f"- 判定：**{ns['status']}**"
+    # 卡片 2：北极星同向检查
+    if ns and not ns.get("missing"):
+        ns_html = (
+            f"<div style='{card_style}'>"
+            f"<p style='margin:0 0 0.4rem;font-weight:600;color:#1E293B;'>"
+            f"🧭 北极星同向检查</p>"
+            f"<p style='margin:0 0 0.15rem;font-size:0.875rem;color:#374151;'>"
+            f"北极星：<b>{ns['north_star']}</b>（{ns['period']}）</p>"
+            f"<p style='margin:0 0 0.15rem;font-size:0.875rem;color:#374151;'>"
+            f"对照组 {ns['control_label']} → 实验组 {ns['treatment_label']}</p>"
+        )
+        if ns.get("rel_delta_label"):
+            ns_html += (
+                f"<p style='margin:0 0 0.15rem;font-size:0.875rem;color:#374151;'>"
+                f"组间差：<b>{ns['delta_label']}（{ns['rel_delta_label']}）</b></p>"
             )
-            if ns["level"] == "success":
-                st.success(ns["status"])
-            elif ns["level"] == "warning":
-                st.warning(ns["status"])
-            else:
-                st.info(ns["status"])
+        else:
+            ns_html += (
+                f"<p style='margin:0 0 0.15rem;font-size:0.875rem;color:#374151;'>"
+                f"组间差：<b>{ns['delta_label']}</b></p>"
+            )
+        ns_icon = "✅" if ns["level"] == "success" else ("⚠️" if ns["level"] == "warning" else "ℹ️")
+        ns_html += (
+            f"<p style='margin:0;font-size:0.875rem;'>{ns_icon} {ns['status']}</p></div>"
+        )
+        st.markdown(ns_html, unsafe_allow_html=True)
+    elif ns and ns.get("missing"):
+        st.caption(f"暂无 **{ns['north_star']}** 趋势数据，请确保实验数据含北极星列。")
 
-    st.caption(
-        "线上实验 readout 惯例：除 p 值外，需确认 **观测效应是否达到事前 MDE**；"
-        "北极星同向检查使用 **与决策指标相同的累计样本**（非趋势图单日），避免日度波动误判。"
+    # 卡片 3：线上实验 readout 惯例（脚注）
+    st.markdown(
+        f"<div style='{card_style}'>"
+        "<small style='color:#6B7280;'>"
+        "📊 <b>线上实验 readout 惯例</b><br>"
+        "· <b>效应量级检查</b>：除 p 值外，需确认<b>观测效应</b>是否达到事前 <b>MDE</b>（最小可检测效应）。<br>"
+        "· <b>北极星方向检查</b>：使用与决策指标<b>相同的累计样本</b>（非趋势图单日），避免日度波动误判。"
+        "</small></div>",
+        unsafe_allow_html=True,
     )
 
 
@@ -1203,18 +1232,52 @@ def render_report_business_summary(analysis: Dict[str, Any]) -> None:
     secondary = [a for a in analyses if not a.get("is_decision_metric")]
 
     st.markdown("##### A/B 检验摘要")
-    st.caption(
-        "下表汇总全部核心指标；**蓝色行**为决策指标（样本量计算与最终拍板依据）。"
-        " 统计检验方法在 **指标配置** 中设定；详细检验流程见 **统计检验** 步骤。"
+    st.markdown(
+        "<small style='color:#9CA3AF;'>"
+        "🔵 蓝色 = 决策指标  |  检验方法见指标配置  |  详细流程："
+        "<span style='color:#2563EB;cursor:pointer;'>统计检验步骤</span>"
+        "</small>",
+        unsafe_allow_html=True,
     )
     _render_core_metrics_summary_table(analyses)
 
-    sig_text = "显著" if decision.get("significant") else "不显著"
-    st.caption(
-        f"决策指标 **{decision.get('metric_name', '—')}** 结论：**{sig_text}** · "
-        f"{decision.get('conclusion', '')}"
+    sig = decision.get("significant")
+    sig_text = "显著" if sig else "不显著"
+    sig_icon = "✅" if sig else "⚠️"
+    sig_color = "#16A34A" if sig else "#D97706"
+    name = decision.get("metric_name", "—")
+    ci_low = float(decision.get("ci_low", 0)) if decision.get("ci_low") is not None else None
+    ci_high = float(decision.get("ci_high", 0)) if decision.get("ci_high") is not None else None
+    p_val = decision.get("p_value")
+    p_str = f"p = {p_val:.4f}" if p_val is not None else ""
+    alpha = float((st.session_state.get("sample_result") or {}).get("alpha", 0.05))
+    is_prop = decision.get("metric_type") == "比例类"
+    ci_unit = " pp" if is_prop else ""
+    ci_str = f"[{ci_low:+.2f}, {ci_high:+.2f}]{ci_unit}" if ci_low is not None and ci_high is not None else "—"
+    ci_crosses_zero = ci_low is not None and ci_high is not None and ci_low <= 0 <= ci_high
+    if ci_crosses_zero and not sig:
+        interpret = "区间包含 0，无足够证据表明实验组与对照组不同。"
+    else:
+        interpret = decision.get("conclusion", "")
+
+    st.markdown(
+        f"<div style='background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;padding:1rem;'>"
+        f"<p style='margin:0 0 0.5rem;font-weight:700;color:#1E293B;'>"
+        f"🔵 决策指标：{name}</p>"
+        f"<p style='margin:0 0 0.25rem;'>"
+        f"{sig_icon} 结论：<b style='color:{sig_color};'>{sig_text}</b>"
+        f"<span style='color:#5B6E8C;'>（{p_str}，α = {alpha:.2f}）</span></p>"
+        f"<p style='margin:0 0 0.25rem;color:#5B6E8C;'>"
+        f"{int((1 - alpha) * 100)}% 置信区间：{ci_str}</p>"
+        f"<p style='margin:0;color:#374151;'>解读：{interpret}</p>"
+        f"</div>",
+        unsafe_allow_html=True,
     )
 
+    st.markdown(
+        "<hr style='margin:1.5rem 0 1rem;border:none;border-top:1px solid #E5E7EB;'>",
+        unsafe_allow_html=True,
+    )
     _render_mde_and_north_star_readout(decision)
 
     if secondary:
@@ -1312,23 +1375,41 @@ def render_experiment_basic_info_section() -> None:
     indexed = {int(c.get("variant_index", -1)): c for c in configs}
 
     st.markdown("##### 实验基本信息")
-    st.caption(f"实验类型：**{exp_design}**")
-    if labels:
-        st.caption(f"版本：**{' / '.join(labels)}**")
+    st.caption(f"实验类型：{exp_design}")
     if labels and configs:
+        from rollout_simulation import get_score_config
+        table_rows = []
         for i, label in enumerate(labels):
+            prefix = "🔵" if i == 0 else "🟢"
+            bg = "" if i == 0 else ' style="background:#F0FDF4;"'
             if i == 0:
-                st.caption(f"· **{label}**（对照组）：无改动")
+                table_rows.append((f"{prefix} {label}", "无改动（对照组）", bg))
                 continue
             item = indexed.get(i, {})
             ct = item.get("change_type", "—")
             cq = item.get("code_quality", "—")
             definition, example = change_type_detail_lines(str(ct))
-            st.caption(
-                f"· **{label}**：改动类型 **{ct}** · 代码质量 {cq}/100"
+            sc = get_score_config(str(ct)) if ct != "—" else {}
+            meaning = sc.get('meaning', '—')
+            # 截断过长的说明文字
+            if len(meaning) > 16:
+                meaning = meaning[:16] + "…"
+            detail_html = (
+                f"<ul style='margin:0;padding-left:1.2em;'>"
+                f"<li><b>改动类型</b>：{ct}</li>"
+                f"<li><b>{sc.get('label', '代码质量')}</b>："
+                f"<b style='color:#15803D;'>{cq}/100</b>（{meaning}）</li>"
             )
             if definition:
-                st.caption(f"  └ {definition} 案例：{example}")
+                detail_html += f"<li><b>修改内容</b>：{definition}</li>"
+            if example:
+                detail_html += f"<li>示例：{example}</li>"
+            detail_html += "</ul>"
+            table_rows.append((f"{prefix} {label}", detail_html, bg))
+        md = "| 版本 | 详情 |\n|------|------|\n"
+        for ver, detail, bg in table_rows:
+            md += f"| {ver} | <div{bg}>{detail}</div> |\n"
+        st.markdown(md, unsafe_allow_html=True)
     else:
         st.caption("改动类型未配置，请先在 **实验基础配置** 中填写。")
 
